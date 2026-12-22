@@ -437,6 +437,37 @@ type countingResolver struct {
 	calls *atomic.Int64
 }
 
+func TestTransformOrchestratorResponsePreflightsAllSizesBeforeUploading(t *testing.T) {
+	store := payload.NewMemoryStore()
+	var stores atomic.Int64
+	options := &api.LargePayloadOptions{
+		Store:           countingStore{store: store, calls: &stores},
+		Resolver:        store,
+		ThresholdBytes:  1,
+		MaxPayloadBytes: 10,
+	}
+
+	actions := make([]*protos.OrchestratorAction, 0, 10)
+	for range 9 {
+		actions = append(actions, &protos.OrchestratorAction{
+			OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+				ScheduleTask: &protos.ScheduleTaskAction{Input: wrapperspb.String("ok")},
+			},
+		})
+	}
+	// 10th payload exceeds MaxPayloadBytes (10).
+	actions = append(actions, &protos.OrchestratorAction{
+		OrchestratorActionType: &protos.OrchestratorAction_ScheduleTask{
+			ScheduleTask: &protos.ScheduleTaskAction{Input: wrapperspb.String("this payload is too large")},
+		},
+	})
+
+	response := &protos.OrchestratorResponse{Actions: actions}
+	err := TransformOrchestratorResponse(context.Background(), options, response)
+	require.ErrorIs(t, err, api.ErrLargePayloadTooLarge)
+	require.Zero(t, stores.Load(), "no payloads should be uploaded when any field fails preflight")
+}
+
 func (r countingResolver) Resolve(ctx context.Context, location string) ([]byte, error) {
 	r.calls.Add(1)
 	return r.store.Resolve(ctx, location)

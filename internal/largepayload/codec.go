@@ -156,6 +156,9 @@ func TransformHistoryEvent(
 		transform = Externalize
 	}
 	plan := newTransformPlan(options, transform)
+	if externalize {
+		plan.preflight = preflightExternalize
+	}
 	planHistoryEvent(plan, event)
 	return plan.run(ctx)
 }
@@ -244,6 +247,7 @@ func TransformOrchestratorResponse(
 		return nil
 	}
 	plan := newTransformPlan(options, Externalize)
+	plan.preflight = preflightExternalize
 	plan.add(&response.CustomStatus)
 	for _, action := range response.Actions {
 		if action == nil {
@@ -327,6 +331,7 @@ func TransformEntityBatchResult(
 		return nil
 	}
 	plan := newTransformPlan(options, Externalize)
+	plan.preflight = preflightExternalize
 	plan.add(&result.EntityState)
 	for _, operationResult := range result.Results {
 		if operationResult == nil || operationResult.GetSuccess() == nil {
@@ -419,4 +424,34 @@ func exceedsThreshold(options *api.LargePayloadOptions, size int) bool {
 	}
 	policy, ok := options.Store.(api.InclusiveLargePayloadThreshold)
 	return ok && policy.UsesInclusiveLargePayloadThreshold()
+}
+
+func preflightExternalize(options *api.LargePayloadOptions, value *wrapperspb.StringValue) error {
+	if value == nil {
+		return nil
+	}
+	if options == nil {
+		if isRecognizedReference(value.GetValue()) {
+			return fmt.Errorf("%w: large payload reference requires a configured store and resolver", api.ErrFeatureNotSupported)
+		}
+		return nil
+	}
+	normalized, err := api.NormalizeLargePayloadOptions(options)
+	if err != nil {
+		return err
+	}
+	isToken, err := isNativePayloadToken(normalized.TokenStore, value.GetValue())
+	if err != nil {
+		return err
+	}
+	if isToken {
+		return nil
+	}
+	if _, ok, err := parseReference(value.GetValue(), normalized.MaxPayloadBytes); ok || err != nil {
+		return err
+	}
+	if len(value.GetValue()) > normalized.MaxPayloadBytes {
+		return fmt.Errorf("%w: %d bytes exceeds %d", api.ErrLargePayloadTooLarge, len(value.GetValue()), normalized.MaxPayloadBytes)
+	}
+	return nil
 }

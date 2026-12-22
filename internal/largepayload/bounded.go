@@ -13,6 +13,8 @@ import (
 // overlaps independent payload I/O without emitting an unbounded burst.
 const maxConcurrentPayloadOperations = 8
 
+type payloadPreflight func(*api.LargePayloadOptions, *wrapperspb.StringValue) error
+
 // runBounded runs operations concurrently, capped at
 // maxConcurrentPayloadOperations, while preserving everything a caller could
 // observe from a sequential loop over the same operations:
@@ -133,6 +135,8 @@ type transformPlan struct {
 	options    *api.LargePayloadOptions
 	transform  payloadTransform
 	operations []func(context.Context) error
+	preflight  payloadPreflight
+	preflights []func() error
 	// queued records the fields already planned. A message may reach the same
 	// field twice, for example when one *protos.HistoryEvent appears in both
 	// the past and new event lists of an orchestrator request. Transforming
@@ -166,6 +170,10 @@ func (p *transformPlan) add(target **wrapperspb.StringValue) {
 	}
 	p.queued[target] = struct{}{}
 	transform, options, value := p.transform, p.options, *target
+	if p.preflight != nil {
+		preflight, options, value := p.preflight, p.options, *target
+		p.preflights = append(p.preflights, func() error { return preflight(options, value) })
+	}
 	p.operations = append(p.operations, func(ctx context.Context) error {
 		transformed, err := transform(ctx, options, value)
 		if err != nil {
@@ -179,5 +187,16 @@ func (p *transformPlan) add(target **wrapperspb.StringValue) {
 }
 
 func (p *transformPlan) run(ctx context.Context) error {
+	if len(p.operations) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, check := range p.preflights {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	return runBounded(ctx, p.operations)
 }
