@@ -2,84 +2,89 @@ package task
 
 import (
 	"fmt"
-	"slices"
-	"strings"
 	"sync"
 
-	"github.com/microsoft/durabletask-go/internal/helpers"
+	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/helpers"
 )
 
-type taskVersionKey struct {
-	name    string
-	version string
-}
-
-type taskRegistration[T any] struct {
-	Name    string
-	Version string
-	Handler T
-}
-
-// TaskRegistration identifies one registered task implementation.
-type TaskRegistration struct {
-	Name    string
-	Version string
-}
-
-// TaskRegistrySnapshot is an immutable view of the tasks registered in a registry.
-type TaskRegistrySnapshot struct {
-	Orchestrators []TaskRegistration
-	Activities    []TaskRegistration
-	Entities      []string
-}
-
-// TaskRegistry contains registered orchestrator, activity, and entity functions.
+// TaskRegistry contains maps of names to corresponding workflow and activity functions.
 type TaskRegistry struct {
-	mu            sync.RWMutex
-	orchestrators map[taskVersionKey]taskRegistration[Orchestrator]
-	activities    map[taskVersionKey]taskRegistration[Activity]
-	entities      map[string]EntityFactory
+	mu                       sync.RWMutex
+	workflows                map[string]Workflow
+	versionedWorkflows       map[string]map[string]Workflow
+	latestVersionedWorkflows map[string]string
+	activities               map[string]Activity
 }
 
 // NewTaskRegistry returns a new [TaskRegistry] struct.
 func NewTaskRegistry() *TaskRegistry {
-	return &TaskRegistry{
-		orchestrators: make(map[taskVersionKey]taskRegistration[Orchestrator]),
-		activities:    make(map[taskVersionKey]taskRegistration[Activity]),
-		entities:      make(map[string]EntityFactory),
+	r := &TaskRegistry{
+		workflows:                make(map[string]Workflow),
+		activities:               make(map[string]Activity),
+		versionedWorkflows:       make(map[string]map[string]Workflow),
+		latestVersionedWorkflows: make(map[string]string),
 	}
 }
 
-// AddOrchestrator adds an orchestrator function to the registry. The name of the orchestrator
+// AddWorkflow adds a workflow function to the registry. The name of the workflow
 // function is determined using reflection.
-func (r *TaskRegistry) AddOrchestrator(o Orchestrator) error {
-	if o == nil {
-		return fmt.Errorf("orchestrator function must not be nil")
-	}
-	return r.AddOrchestratorN(helpers.GetTaskFunctionName(o), o)
+func (r *TaskRegistry) AddWorkflow(o Workflow) error {
+	name := helpers.GetTaskFunctionName(o)
+	return r.AddWorkflowN(name, o)
 }
 
-// AddOrchestratorN adds an orchestrator function to the registry with a specified name.
-func (r *TaskRegistry) AddOrchestratorN(name string, o Orchestrator) error {
-	return r.AddOrchestratorNVersion(name, "", o)
-}
-
-// AddOrchestratorVersion adds a versioned orchestrator whose name is determined using reflection.
-func (r *TaskRegistry) AddOrchestratorVersion(version string, o Orchestrator) error {
-	if o == nil {
-		return fmt.Errorf("orchestrator function must not be nil")
-	}
-	return r.AddOrchestratorNVersion(helpers.GetTaskFunctionName(o), version, o)
-}
-
-// AddOrchestratorNVersion adds an orchestrator with an explicit name and version.
-func (r *TaskRegistry) AddOrchestratorNVersion(name, version string, o Orchestrator) error {
-	if o == nil {
-		return fmt.Errorf("orchestrator function must not be nil")
-	}
+// AddWorkflowN adds a workflow function to the registry with a specified name.
+func (r *TaskRegistry) AddWorkflowN(name string, o Workflow) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return addTaskRegistration(r.orchestrators, "orchestrator", name, version, o)
+
+	if _, ok := r.workflows[name]; ok {
+		return fmt.Errorf("workflow named '%s' is already registered", name)
+	}
+	r.workflows[name] = o
+	return nil
+}
+
+// AddVersionedWorkflow adds a versioned workflow function to the registry with a specified name.
+func (r *TaskRegistry) AddVersionedWorkflow(canonicalName string, isLatest bool, o Workflow) error {
+	name := helpers.GetTaskFunctionName(o)
+	return r.AddVersionedWorkflowN(canonicalName, name, isLatest, o)
+}
+
+// AddVersionedWorkflowN adds a versioned workflow function to the registry.
+// Returns an error if a workflow with the same version name is already registered.
+func (r *TaskRegistry) AddVersionedWorkflowN(canonicalName string, name string, isLatest bool, o Workflow) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if versions, ok := r.versionedWorkflows[canonicalName]; ok {
+		if _, ok := versions[name]; ok {
+			return fmt.Errorf("versioned workflow named '%s' is already registered", name)
+		}
+	} else {
+		r.versionedWorkflows[canonicalName] = make(map[string]Workflow)
+	}
+	r.versionedWorkflows[canonicalName][name] = o
+	if isLatest {
+		r.latestVersionedWorkflows[canonicalName] = name
+	}
+	return nil
+}
+
+// UpsertVersionedWorkflowN adds or replaces a versioned workflow function in the registry.
+// Used by callers that intentionally re-register (e.g. hot-reload).
+func (r *TaskRegistry) UpsertVersionedWorkflowN(canonicalName string, name string, isLatest bool, o Workflow) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.versionedWorkflows[canonicalName]; !ok {
+		r.versionedWorkflows[canonicalName] = make(map[string]Workflow)
+	}
+	r.versionedWorkflows[canonicalName][name] = o
+	if isLatest {
+		r.latestVersionedWorkflows[canonicalName] = name
+	}
 }
 
 // AddActivity adds an activity function to the registry. The name of the activity
@@ -92,245 +97,86 @@ func (r *TaskRegistry) AddActivity(a Activity) error {
 }
 
 // AddActivityN adds an activity function to the registry with a specified name.
+// Returns an error if an activity with the same name is already registered.
 func (r *TaskRegistry) AddActivityN(name string, a Activity) error {
-	return r.AddActivityNVersion(name, "", a)
-}
-
-// AddActivityVersion adds a versioned activity whose name is determined using reflection.
-func (r *TaskRegistry) AddActivityVersion(version string, a Activity) error {
-	if a == nil {
-		return fmt.Errorf("activity function must not be nil")
-	}
-	return r.AddActivityNVersion(helpers.GetTaskFunctionName(a), version, a)
-}
-
-// AddActivityNVersion adds an activity with an explicit name and version.
-func (r *TaskRegistry) AddActivityNVersion(name, version string, a Activity) error {
-	if a == nil {
-		return fmt.Errorf("activity function must not be nil")
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return addTaskRegistration(r.activities, "activity", name, version, a)
-}
 
-// AddEntity adds an entity function to the registry. The name of the entity
-// function is determined using reflection.
-func (r *TaskRegistry) AddEntity(e Entity) error {
-	if e == nil {
-		return fmt.Errorf("entity function must not be nil")
+	if _, ok := r.activities[name]; ok {
+		return fmt.Errorf("activity named '%s' is already registered", name)
 	}
-	return r.AddEntityN(helpers.GetTaskFunctionName(e), e)
-}
-
-// AddEntityN adds a shared entity function with a specified name. The function
-// can be invoked concurrently by different entity batches and must be thread-safe.
-func (r *TaskRegistry) AddEntityN(name string, e Entity) error {
-	if e == nil {
-		return fmt.Errorf("entity function must not be nil")
-	}
-	return r.AddEntityFactoryN(name, func(EntityFactoryContext) (EntityBatch, error) {
-		return EntityBatch{Entity: e}, nil
-	})
-}
-
-// AddEntityFactory adds an entity factory whose name is determined using reflection.
-func (r *TaskRegistry) AddEntityFactory(factory EntityFactory) error {
-	if factory == nil {
-		return fmt.Errorf("entity factory must not be nil")
-	}
-	return r.AddEntityFactoryN(helpers.GetTaskFunctionName(factory), factory)
-}
-
-// AddEntityFactoryN adds a named factory that creates one entity implementation per batch.
-func (r *TaskRegistry) AddEntityFactoryN(name string, factory EntityFactory) error {
-	if factory == nil {
-		return fmt.Errorf("entity factory must not be nil")
-	}
-	if name != "*" {
-		if err := helpers.ValidateEntityName(name); err != nil {
-			return err
-		}
-		name = helpers.ToLowerInvariant(name)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.entities[name]; ok {
-		return fmt.Errorf("entity named '%s' is already registered", name)
-	}
-	r.entities[name] = factory
+	r.activities[name] = a
 	return nil
 }
 
-func (r *TaskRegistry) getOrchestrator(name, version string) (Orchestrator, bool) {
+// UpsertActivityN adds or replaces an activity function in the registry.
+// Used by callers that intentionally re-register (e.g. hot-reload).
+func (r *TaskRegistry) UpsertActivityN(name string, a Activity) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.activities[name] = a
+}
+
+// ResolveWorkflow looks up a workflow by name under a single read lock.
+// It checks: exact match → versioned match → wildcard, returning the first hit.
+// Returns the resolved workflow, an optional version string, or an error.
+func (r *TaskRegistry) ResolveWorkflow(name string, pinnedVersion *string) (Workflow, *string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return resolveTaskRegistration(r.orchestrators, name, version)
+
+	// Exact non-versioned match.
+	if w, ok := r.workflows[name]; ok {
+		return w, nil, nil
+	}
+
+	// Versioned match.
+	if versions, ok := r.versionedWorkflows[name]; ok {
+		var versionToUse string
+		if pinnedVersion != nil {
+			versionToUse = *pinnedVersion
+		} else if latest, ok := r.latestVersionedWorkflows[name]; ok {
+			versionToUse = latest
+		} else {
+			return nil, nil, fmt.Errorf("versioned workflow '%s' does not have a latest version registered", name)
+		}
+		if w, ok := versions[versionToUse]; ok {
+			return w, &versionToUse, nil
+		}
+		return nil, nil, api.NewUnsupportedVersionError()
+	} else if pinnedVersion != nil {
+		return nil, nil, api.NewUnsupportedVersionError()
+	}
+
+	// Wildcard fallback.
+	if w, ok := r.workflows["*"]; ok {
+		return w, nil, nil
+	}
+
+	return nil, nil, fmt.Errorf("workflow named '%s' is not registered", name)
 }
 
-func (r *TaskRegistry) getActivity(name, version string) (Activity, bool) {
+// getActivity returns an activity by name. Package-internal.
+func (r *TaskRegistry) getActivity(name string) (Activity, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return resolveTaskRegistration(r.activities, name, version)
+	a, ok := r.activities[name]
+	return a, ok
 }
 
-func (r *TaskRegistry) hasOrchestrator(name, version string) bool {
-	_, ok := r.getOrchestrator(name, version)
-	return ok
+// RemoveVersionedWorkflow removes all versions of a workflow from the registry.
+func (r *TaskRegistry) RemoveVersionedWorkflow(canonicalName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	delete(r.versionedWorkflows, canonicalName)
+	delete(r.latestVersionedWorkflows, canonicalName)
 }
 
-func (r *TaskRegistry) getEntityFactory(name string) (EntityFactory, bool) {
-	if name != "*" {
-		name = helpers.ToLowerInvariant(name)
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	factory, ok := r.entities[name]
-	if !ok {
-		factory, ok = r.entities["*"]
-	}
-	return factory, ok
-}
+// RemoveActivity removes an activity from the registry.
+func (r *TaskRegistry) RemoveActivity(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-// Snapshot returns a deterministic, immutable view of the registry.
-func (r *TaskRegistry) Snapshot() TaskRegistrySnapshot {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	snapshot := TaskRegistrySnapshot{
-		Orchestrators: snapshotTaskRegistrations(r.orchestrators),
-		Activities:    snapshotTaskRegistrations(r.activities),
-		Entities:      make([]string, 0, len(r.entities)),
-	}
-	for name := range r.entities {
-		snapshot.Entities = append(snapshot.Entities, name)
-	}
-	sortTaskRegistrations(snapshot.Orchestrators)
-	sortTaskRegistrations(snapshot.Activities)
-	slices.Sort(snapshot.Entities)
-	return snapshot
-}
-
-func resolveTaskRegistration[T any](
-	registrations map[taskVersionKey]taskRegistration[T],
-	name string,
-	version string,
-) (T, bool) {
-	key := taskVersionKey{
-		name:    normalizeTaskName(name),
-		version: normalizeTaskVersionForComparison(version),
-	}
-	if registration, ok := registrations[key]; ok {
-		return registration.Handler, true
-	}
-
-	nameHasVersions := hasVersionedTaskRegistration(registrations, key.name)
-	if key.version != "" && !nameHasVersions {
-		if registration, ok := registrations[taskVersionKey{name: key.name}]; ok {
-			return registration.Handler, true
-		}
-	}
-	if key.name == "*" || nameHasVersions {
-		var zero T
-		return zero, false
-	}
-
-	key.name = "*"
-	if registration, ok := registrations[key]; ok {
-		return registration.Handler, true
-	}
-	if key.version != "" && !hasVersionedTaskRegistration(registrations, key.name) {
-		if registration, ok := registrations[taskVersionKey{name: key.name}]; ok {
-			return registration.Handler, true
-		}
-	}
-	var zero T
-	return zero, false
-}
-
-func addTaskRegistration[T any](
-	registrations map[taskVersionKey]taskRegistration[T],
-	kind string,
-	name string,
-	version string,
-	handler T,
-) error {
-	key, err := newTaskVersionKey(name, version)
-	if err != nil {
-		return err
-	}
-	if _, ok := registrations[key]; ok {
-		return duplicateTaskRegistrationError(kind, name, version)
-	}
-	registrations[key] = taskRegistration[T]{Name: name, Version: version, Handler: handler}
-	return nil
-}
-
-func hasVersionedTaskRegistration[T any](
-	registrations map[taskVersionKey]taskRegistration[T],
-	name string,
-) bool {
-	for key := range registrations {
-		if key.name == name && key.version != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func snapshotTaskRegistrations[T any](
-	registrations map[taskVersionKey]taskRegistration[T],
-) []TaskRegistration {
-	snapshot := make([]TaskRegistration, 0, len(registrations))
-	for _, registration := range registrations {
-		snapshot = append(snapshot, TaskRegistration{
-			Name:    registration.Name,
-			Version: registration.Version,
-		})
-	}
-	return snapshot
-}
-
-func newTaskVersionKey(name, version string) (taskVersionKey, error) {
-	if name == "" {
-		return taskVersionKey{}, fmt.Errorf("task name must not be empty")
-	}
-	normalizedVersion, err := normalizeTaskVersionForRegistration(version)
-	if err != nil {
-		return taskVersionKey{}, err
-	}
-	return taskVersionKey{name: normalizeTaskName(name), version: normalizedVersion}, nil
-}
-
-func normalizeTaskName(name string) string {
-	return strings.ToLower(name)
-}
-
-func normalizeTaskVersionForRegistration(version string) (string, error) {
-	if version != "" && strings.TrimSpace(version) == "" {
-		return "", fmt.Errorf("task version cannot consist only of whitespace")
-	}
-	return strings.ToLower(version), nil
-}
-
-func normalizeTaskVersionForComparison(version string) string {
-	if strings.TrimSpace(version) == "" {
-		return ""
-	}
-	return strings.ToLower(version)
-}
-
-func duplicateTaskRegistrationError(kind, name, version string) error {
-	if version == "" {
-		return fmt.Errorf("%s named '%s' is already registered", kind, name)
-	}
-	return fmt.Errorf("%s named '%s' with version '%s' is already registered", kind, name, version)
-}
-
-func sortTaskRegistrations(registrations []TaskRegistration) {
-	slices.SortFunc(registrations, func(left, right TaskRegistration) int {
-		if comparison := strings.Compare(strings.ToLower(left.Name), strings.ToLower(right.Name)); comparison != 0 {
-			return comparison
-		}
-		return strings.Compare(strings.ToLower(left.Version), strings.ToLower(right.Version))
-	})
+	delete(r.activities, name)
 }

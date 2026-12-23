@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/microsoft/durabletask-go/api"
-	"github.com/microsoft/durabletask-go/samples/internal/dtssample"
-	"github.com/microsoft/durabletask-go/task"
+	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/sqlite"
+	"github.com/dapr/durabletask-go/task"
 )
 
 const (
@@ -23,156 +23,61 @@ const (
 var attempts = &attemptStore{counts: make(map[string]int)}
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("SAMPLE_OK retries")
-}
+	// Create a new task registry and add the workflow and activities
+	r := task.NewTaskRegistry()
+	r.AddWorkflow(RetryActivityWorkflow)
+	r.AddActivity(RandomFailActivity)
 
-func run() (err error) {
-	registry := task.NewTaskRegistry()
-	if err := registry.AddOrchestratorN("SampleRetryRecovery", retryRecoveryOrchestrator); err != nil {
-		return err
-	}
-	if err := registry.AddOrchestratorN("SampleRetryHandlerStops", retryHandlerStopsOrchestrator); err != nil {
-		return err
-	}
-	if err := registry.AddOrchestratorN("SampleRetryNonRetriable", retryNonRetriableOrchestrator); err != nil {
-		return err
-	}
-	if err := registry.AddActivityN("SampleControlledFailure", controlledFailureActivity); err != nil {
-		return err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	app, err := dtssample.Start(ctx, registry)
+	// Init the client
+	ctx := context.Background()
+	client, worker, err := Init(ctx, r)
 	if err != nil {
-		return err
+		log.Fatalf("Failed to initialize the client: %v", err)
 	}
-	recoveryID := dtssample.NewInstanceID("retries-recovery")
-	handlerID := dtssample.NewInstanceID("retries-handler")
-	nonRetriableID := dtssample.NewInstanceID("retries-non-retriable")
-	ids := []api.InstanceID{recoveryID, handlerID, nonRetriableID}
-	defer func() { err = errors.Join(err, dtssample.Cleanup(app.Client, ids...), app.Shutdown()) }()
+	defer worker.Shutdown(ctx)
 
-	if err := verifyRecovery(ctx, app.Client, recoveryID); err != nil {
-		return err
-	}
-	if err := verifyHandlerStop(ctx, app.Client, handlerID); err != nil {
-		return err
-	}
-	if err := verifyNonRetriable(ctx, app.Client, nonRetriableID); err != nil {
-		return err
-	}
-	return nil
-}
-
-func verifyRecovery(ctx context.Context, client interface {
-	ScheduleNewOrchestration(context.Context, string, ...api.NewOrchestrationOptions) (api.InstanceID, error)
-	WaitForOrchestrationCompletion(context.Context, api.InstanceID, ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error)
-}, id api.InstanceID) error {
-	input := failurePlan{Key: string(id), FailuresBeforeSuccess: 2}
-	if _, err := client.ScheduleNewOrchestration(ctx, "SampleRetryRecovery",
-		api.WithInstanceID(id), api.WithInput(input)); err != nil {
-		return err
-	}
-	metadata, err := client.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
+	// Start a new workflow
+	id, err := client.ScheduleNewWorkflow(ctx, RetryActivityWorkflow)
 	if err != nil {
-		return err
+		log.Fatalf("Failed to schedule new workflow: %v", err)
 	}
-	if err := dtssample.RequireCompleted(metadata); err != nil {
-		return err
-	}
-	var output retryResult
-	if err := metadata.ReadOutput(&output); err != nil {
-		return err
-	}
-	if output.Key != input.Key || output.Attempts != 3 || output.Value != "recovered" {
-		return fmt.Errorf("retry recovery result = %+v, want key %q attempts 3 recovered", output, input.Key)
-	}
-	fmt.Printf("verified deterministic recovery after %d attempts\n", output.Attempts)
-	return nil
-}
 
-func verifyHandlerStop(ctx context.Context, client interface {
-	ScheduleNewOrchestration(context.Context, string, ...api.NewOrchestrationOptions) (api.InstanceID, error)
-	WaitForOrchestrationCompletion(context.Context, api.InstanceID, ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error)
-}, id api.InstanceID) error {
-	input := failurePlan{Key: string(id), Mode: "handler-stop"}
-	if _, err := client.ScheduleNewOrchestration(ctx, "SampleRetryHandlerStops",
-		api.WithInstanceID(id), api.WithInput(input)); err != nil {
-		return err
-	}
-	metadata, err := client.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
+	// Wait for the workflow to complete
+	metadata, err := client.WaitForWorkflowCompletion(ctx, id)
 	if err != nil {
-		return err
+		log.Fatalf("Failed to wait for workflow to complete: %v", err)
 	}
-	if metadata.RuntimeStatus != api.RUNTIME_STATUS_FAILED {
-		return fmt.Errorf("handler-stop status = %s, want FAILED", metadata.RuntimeStatus)
-	}
-	if !failureChainContains(metadata.FailureDetails, handlerStopFailureType) {
-		return fmt.Errorf("handler-stop failure chain missing %s: %v", handlerStopFailureType, metadata.FailureDetails)
-	}
-	if got := attempts.Count(input.Key); got != 1 {
-		return fmt.Errorf("handler-stop attempts = %d, want 1", got)
-	}
-	fmt.Println("verified retry handler stops on a typed durable failure")
-	return nil
-}
 
-func verifyNonRetriable(ctx context.Context, client interface {
-	ScheduleNewOrchestration(context.Context, string, ...api.NewOrchestrationOptions) (api.InstanceID, error)
-	WaitForOrchestrationCompletion(context.Context, api.InstanceID, ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error)
-}, id api.InstanceID) error {
-	input := failurePlan{Key: string(id), Mode: "non-retriable"}
-	if _, err := client.ScheduleNewOrchestration(ctx, "SampleRetryNonRetriable",
-		api.WithInstanceID(id), api.WithInput(input)); err != nil {
-		return err
-	}
-	metadata, err := client.WaitForOrchestrationCompletion(ctx, id, api.WithFetchPayloads(true))
+	// Print the results
+	metadataEnc, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
-		return err
+		log.Fatalf("Failed to encode result to JSON: %v", err)
 	}
-	if metadata.RuntimeStatus != api.RUNTIME_STATUS_FAILED {
-		return fmt.Errorf("non-retriable status = %s, want FAILED", metadata.RuntimeStatus)
-	}
-	details := findFailure(metadata.FailureDetails, nonRetriableType)
-	if details == nil {
-		return fmt.Errorf("non-retriable failure chain missing %s: %v", nonRetriableType, metadata.FailureDetails)
-	}
-	if !details.IsNonRetriable {
-		return fmt.Errorf("%s was not marked non-retriable", nonRetriableType)
-	}
-	if details.Properties["category"] != "validation" || details.Properties["sample"] != "retries" {
-		return fmt.Errorf("unexpected custom failure properties: %+v", details.Properties)
-	}
-	if got := attempts.Count(input.Key); got != 1 {
-		return fmt.Errorf("non-retriable attempts = %d, want 1", got)
-	}
-	fmt.Println("verified non-retriable typed failure and custom properties")
-	return nil
+	log.Printf("Workflow completed: %v", string(metadataEnc))
 }
 
-func retryRecoveryOrchestrator(ctx *task.OrchestrationContext) (any, error) {
-	var input failurePlan
-	if err := ctx.GetInput(&input); err != nil {
-		return nil, err
-	}
-	var output retryResult
-	if err := ctx.CallActivity("SampleControlledFailure",
-		task.WithActivityInput(input),
-		task.WithActivityRetryPolicy(sampleRetryPolicy()),
-	).Await(&output); err != nil {
-		return nil, err
-	}
-	return output, nil
-}
+// Init creates and initializes an in-memory client and worker pair with default configuration.
+func Init(ctx context.Context, r *task.TaskRegistry) (backend.TaskHubClient, backend.TaskHubWorker, error) {
+	logger := backend.DefaultLogger()
 
-func retryHandlerStopsOrchestrator(ctx *task.OrchestrationContext) (any, error) {
-	var input failurePlan
-	if err := ctx.GetInput(&input); err != nil {
-		return nil, err
+	// Create an executor
+	executor := task.NewTaskExecutor(r)
+
+	// Create a new backend
+	// Use the in-memory sqlite provider by specifying ""
+	be := sqlite.NewSqliteBackend(sqlite.NewSqliteOptions(""), logger)
+	workflowWorker := backend.NewWorkflowWorker(backend.WorkflowWorkerOptions{
+		Backend:  be,
+		Executor: executor,
+		Logger:   logger,
+	})
+	activityWorker := backend.NewActivityTaskWorker(be, executor, logger)
+	taskHubWorker := backend.NewTaskHubWorker(be, workflowWorker, activityWorker, logger)
+
+	// Start the worker
+	err := taskHubWorker.Start(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	return nil, ctx.CallActivity("SampleControlledFailure",
 		task.WithActivityInput(input),
@@ -180,20 +85,9 @@ func retryHandlerStopsOrchestrator(ctx *task.OrchestrationContext) (any, error) 
 	).Await(nil)
 }
 
-func retryNonRetriableOrchestrator(ctx *task.OrchestrationContext) (any, error) {
-	var input failurePlan
-	if err := ctx.GetInput(&input); err != nil {
-		return nil, err
-	}
-	return nil, ctx.CallActivity("SampleControlledFailure",
-		task.WithActivityInput(input),
-		task.WithActivityRetryPolicy(sampleRetryPolicy()),
-	).Await(nil)
-}
-
-func sampleRetryPolicy() *task.RetryPolicy {
-	return &task.RetryPolicy{
-		MaxAttempts:          5,
+func RetryActivityWorkflow(ctx *task.WorkflowContext) (any, error) {
+	if err := ctx.CallActivity(RandomFailActivity, task.WithActivityRetryPolicy(&task.RetryPolicy{
+		MaxAttempts:          10,
 		InitialRetryInterval: 100 * time.Millisecond,
 		BackoffCoefficient:   1,
 		MaxRetryInterval:     100 * time.Millisecond,

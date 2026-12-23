@@ -1,13 +1,15 @@
 package task
 
 import (
+	"cmp"
 	"container/list"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"math"
-	"runtime/debug"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,131 +18,157 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	"github.com/microsoft/durabletask-go/api"
-	"github.com/microsoft/durabletask-go/internal/contextprop"
-	"github.com/microsoft/durabletask-go/internal/dttrace"
-	"github.com/microsoft/durabletask-go/internal/failure"
-	"github.com/microsoft/durabletask-go/internal/helpers"
-	"github.com/microsoft/durabletask-go/internal/protos"
-	"github.com/microsoft/durabletask-go/internal/tagcodec"
+	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/helpers"
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/kit/ptr"
 )
 
-// Orchestrator is the functional interface for orchestrator functions.
-type Orchestrator func(ctx *OrchestrationContext) (any, error)
+// externalEventIndefiniteFireAt is the sentinel fire-at value used for the
+// synthetic timer backing WaitForExternalEvent calls with a negative
+// timeout. It is chosen far enough in the future that it effectively never
+// fires, and is used on replay to recognize optional pending timers that
+// may be absent from histories produced by prior releases (see
+// dropOptionalExternalEventTimerAt).
+var externalEventIndefiniteFireAt = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 
-type replayEvent struct {
-	event       *protos.HistoryEvent
-	isReplaying bool
+type recordedDetachedSpawn struct {
+	eventID    int32
+	instanceID string
 }
 
-// OrchestrationContext is the parameter type for orchestrator functions.
-//
-// Deferred functions can issue and await durable work when their coroutine
-// returns normally. When the runtime forcibly unloads a waiting coroutine,
-// durable operations instead panic with ErrTaskBlocked before changing state.
-// Applications must not recover that control-flow signal.
-type OrchestrationContext struct {
+// Workflow is the functional interface for workflow functions.
+type Workflow func(ctx *WorkflowContext) (any, error)
+
+// WorkflowContext is the parameter type for workflow functions.
+type WorkflowContext struct {
 	ID             api.InstanceID
 	Name           string
-	Version        string
+	VersionName    *string
 	IsReplaying    bool
 	CurrentTimeUtc time.Time
 
-	contextFields        api.ContextFields
-	errorProperties      api.ErrorPropertiesProvider
-	orchestrationTags    map[string]string
-	logger               *slog.Logger
-	metrics              MetricsHooks
-	orchestrationOptions OrchestrationOptions
-	parentInstanceID     api.InstanceID
-	executionID          string
-	registry             *TaskRegistry
-	rawInput             []byte
-	oldEvents            []*protos.HistoryEvent
-	newEvents            []*protos.HistoryEvent
-	suspendedEvents      []replayEvent
-	resumedEvents        []replayEvent
-	isSuspended          bool
-	isTerminated         bool
-	historyIndex         int
-	// processedEventsThisTurn follows DTS numEventsProcessed semantics and
-	// excludes orchestration control markers.
-	processedEventsThisTurn  int
-	maxEventsPerTurnExceeded bool
-	maxHistoryEventsExceeded bool
-	sequenceNumber           int32
-	newGuidCounter           uint64
-	pendingActions           map[int32]*protos.OrchestratorAction
-	pendingTasks             map[int32]*completableTask
-	pendingEntityTasks       map[string]*completableTask
-	continuedAsNew           bool
-	continuedAsNewInput      any
-	continuedAsNewVersion    *wrapperspb.StringValue
-	customStatus             string
-	defaultVersion           string
-	converter                api.DataConverter
-	entitiesSupported        bool
-	scheduler                *coroutineScheduler
-	unwinding                bool
-	root                     *OrchestrationContext
-	scope                    *cancellationScope
-	derived                  []*OrchestrationContext
+	registry            *TaskRegistry
+	rawInput            []byte
+	oldEvents           []*protos.HistoryEvent
+	newEvents           []*protos.HistoryEvent
+	suspendedEvents     []*protos.HistoryEvent
+	isSuspended         bool
+	isTerminated        bool
+	historyIndex        int
+	sequenceNumber      int32
+	pendingActions      map[int32]*protos.WorkflowAction
+	pendingTasks        map[int32]*completableTask
+	continuedAsNew      bool
+	continuedAsNewInput any
+	customStatus        string
+
+	// executionID is the execution ID of the ExecutionStarted event, which
+	// nextTaskExecutionID derives TaskExecutionIds from.
+	executionID string
 
 	bufferedExternalEvents     map[string]*list.List
 	pendingExternalEventTasks  map[string]*list.List
 	eventChannels              map[string]any
 	eventWaiters               map[string]map[*coroutine]struct{}
 	saveBufferedExternalEvents bool
-	// continueAsNewFinalized is true while a successfully built continue-as-new
-	// completion is this execution's pending terminal action.
-	continueAsNewFinalized bool
+	logger                     backend.Logger
+	historyPatches             map[string]bool
+	appliedPatches             map[string]bool
+	encounteredPatches         []string
+	propagatedHistory          *api.PropagatedHistory
 
-	criticalSectionID               string
-	criticalSectionLocks            []string
-	criticalSectionAvailable        map[string]bool
-	criticalSectionRequestCommitted bool
-	criticalSectionAbandoned        bool
+	// defaultDetachedWorkflowCounter tracks how many ScheduleNewDetachedWorkflow
+	// calls have used the default-generated instance ID this execution.
+	// It is incremented only when the caller does not pass
+	// WithDetachedWorkflowInstanceID, so the suffix on generated IDs
+	// reflects the order of default-ID spawns rather than the global
+	// action sequence. Reset by start() each replay so the same workflow
+	// code path always produces the same IDs.
+	defaultDetachedWorkflowCounter int32
 
-	// trace observes history at its consumption point so replayed events and
-	// events left unconsumed by turn budgets never export spans.
-	trace *dttrace.Orchestration
+	// recordedDetachedIDs holds the instance IDs of the detached workflows
+	// already spawned according to past history, in order. The Nth
+	// ScheduleNewDetachedWorkflow call of an execution returns the Nth
+	// recorded ID, so a replay under a different caller instance ID (a
+	// rerun) keeps referring to the instance that actually exists.
+	//
+	// A recorded spawn is only handed to a call whose sequence number has
+	// reached the event's ID. An event with a higher ID belongs to a later
+	// call: the spawn in between is missing from history (its dispatch
+	// failed and is being retried), so the earlier call is still new.
+	recordedDetached  []recordedDetachedSpawn
+	detachedCallIndex int
 }
 
-// callSubOrchestratorOptions is a struct that holds the options for the CallSubOrchestrator orchestrator method.
-type callSubOrchestratorOptions struct {
-	instanceID string
-	rawInput   *wrapperspb.StringValue
-	version    *wrapperspb.StringValue
-
-	retryPolicy   *RetryPolicy
-	tags          map[string]string
-	contextFields api.ContextFields
+// callChildWorkflowOptions is a struct that holds the options for the CallChildWorkflow workflow method.
+type callChildWorkflowOptions struct {
+	instanceID         string
+	rawInput           *wrapperspb.StringValue
+	targetAppID        *string
+	targetAppNamespace *string
+	retryPolicy        *RetryPolicy
+	propagationScope   *protos.HistoryPropagationScope
+	inheritedTags      []string
+	priority           *protos.Priority
 }
 
-func (options *callSubOrchestratorOptions) versionOrDefault(defaultVersion string) *wrapperspb.StringValue {
-	if options.version != nil {
-		return options.version
-	}
-	if defaultVersion == "" {
+// WithChildWorkflowPriority sets the child's level, else it inherits the parent's.
+func WithChildWorkflowPriority(level protos.PriorityLevel) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		p, err := api.NewPriority(level)
+		if err != nil {
+			return err
+		}
+		opts.priority = p
 		return nil
 	}
-	return wrapperspb.String(defaultVersion)
 }
 
-// SubOrchestratorOption configures [OrchestrationContext.CallSubOrchestrator].
-type SubOrchestratorOption func(*callSubOrchestratorOptions, api.DataConverter) error
+// ChildWorkflowOption is the interface for options passed to CallChildWorkflow.
+type ChildWorkflowOption interface {
+	applyChildWorkflowOption(*callChildWorkflowOptions) error
+}
 
-// ContinueAsNewOption is a functional option type for the ContinueAsNew orchestrator method.
-type ContinueAsNewOption func(*OrchestrationContext)
+// ChildWorkflowOptionFunc adapts a function to the ChildWorkflowOption interface.
+type ChildWorkflowOptionFunc func(*callChildWorkflowOptions) error
 
-// WithKeepUnprocessedEvents instructs the runtime to carry forward external
-// events that this execution did not deliver. That includes events that arrive
-// after the orchestrator function returns, even if a wait for the same event
-// name is still pending. An event that completed a wait before the function
-// returned was delivered, even if the wait was never awaited.
+func (f ChildWorkflowOptionFunc) applyChildWorkflowOption(opts *callChildWorkflowOptions) error {
+	return f(opts)
+}
+
+// ContinueAsNewOption is a functional option type for the ContinueAsNew workflow method.
+type ContinueAsNewOption func(*WorkflowContext)
+
+// WithChildWorkflowAppID is a functional option type for the CallChildWorkflow workflow method that specifies the app ID of the target activity.
+func WithChildWorkflowAppID(appID string) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		opts.targetAppID = &appID
+		return nil
+	}
+}
+
+// WithChildWorkflowAppNamespace specifies the Dapr namespace that hosts the
+// target child workflow. When set, the routing envelope carries a
+// targetAppNamespace so that the caller sidecar performs a durable
+// cross-namespace dispatch (service invocation with per-hop reminders)
+// instead of a direct actor call via placement. Must be combined with
+// WithChildWorkflowAppID; setting a namespace without an app ID is
+// rejected when the child workflow is scheduled. Cross-namespace calls are
+// gated by the WorkflowAccessPolicy feature: a policy on the target side
+// must explicitly permit the caller's (namespace, appID).
+func WithChildWorkflowAppNamespace(namespace string) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		opts.targetAppNamespace = &namespace
+		return nil
+	}
+}
+
+// WithKeepUnprocessedEvents returns a ContinueAsNewOptions struct that instructs the
+// runtime to carry forward any unprocessed external events to the new instance.
 func WithKeepUnprocessedEvents() ContinueAsNewOption {
-	return func(ctx *OrchestrationContext) {
-		ctx.effectContext()
+	return func(ctx *WorkflowContext) {
 		ctx.saveBufferedExternalEvents = true
 	}
 }
@@ -157,11 +185,11 @@ func WithContinueAsNewVersion(version string) ContinueAsNewOption {
 	}
 }
 
-// WithSubOrchestratorInput is a functional option type for the CallSubOrchestrator
-// orchestrator method that serializes an input value with the configured converter.
-func WithSubOrchestratorInput(input any) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, converter api.DataConverter) error {
-		bytes, err := marshalData(converter, input)
+// WithChildWorkflowInput is a functional option type for the CallChildWorkflow
+// workflow method that takes an input value and marshals it to JSON.
+func WithChildWorkflowInput(input any) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		bytes, err := marshalData(input)
 		if err != nil {
 			return fmt.Errorf("failed to serialize input: %w", err)
 		}
@@ -170,115 +198,52 @@ func WithSubOrchestratorInput(input any) SubOrchestratorOption {
 	}
 }
 
-// WithRawSubOrchestratorInput is a functional option type for the CallSubOrchestrator
-// orchestrator method that takes a raw input value.
-func WithRawSubOrchestratorInput(input string) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, _ api.DataConverter) error {
-		opts.rawInput = wrapperspb.String(input)
+// WithRawChildWorkflowInput is a functional option type for the CallChildWorkflow
+// workflow method that takes a raw input value.
+func WithRawChildWorkflowInput(input *wrapperspb.StringValue) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		opts.rawInput = input
 		return nil
 	}
 }
 
-// WithSubOrchestrationInstanceID is a functional option type for the CallSubOrchestrator
-// orchestrator method that specifies the instance ID of the sub-orchestration.
-func WithSubOrchestrationInstanceID(instanceID string) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, _ api.DataConverter) error {
+// WithChildWorkflowInstanceID is a functional option type for the CallChildWorkflow
+// workflow method that specifies the instance ID of the child workflow.
+func WithChildWorkflowInstanceID(instanceID string) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
 		opts.instanceID = instanceID
 		return nil
 	}
 }
 
-// WithSubOrchestrationVersion configures the sub-orchestration version.
-func WithSubOrchestrationVersion(version string) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, _ api.DataConverter) error {
-		opts.version = wrapperspb.String(version)
+// WithChildWorkflowInheritedTags names tags of the calling workflow that the
+// child workflow starts with too, with the caller's values. A name the
+// calling workflow has no tag for is skipped. Without this option a child
+// starts with no tags.
+func WithChildWorkflowInheritedTags(names ...string) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		opts.inheritedTags = append(opts.inheritedTags, names...)
 		return nil
 	}
 }
 
-// WithSubOrchestrationTags adds user tags to a sub-orchestration.
-func WithSubOrchestrationTags(tags map[string]string) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, _ api.DataConverter) error {
-		if err := validateUnreservedKeys("sub-orchestration tag", tags); err != nil {
-			return err
+func WithChildWorkflowRetryPolicy(policy *RetryPolicy) ChildWorkflowOptionFunc {
+	return func(opt *callChildWorkflowOptions) error {
+		if policy == nil {
+			return nil
 		}
-		opts.tags = maps.Clone(tags)
-		return nil
-	}
-}
-
-// WithSubOrchestrationContextFields adds immutable context fields to a
-// sub-orchestration.
-func WithSubOrchestrationContextFields(fields api.ContextFields) SubOrchestratorOption {
-	return func(opts *callSubOrchestratorOptions, _ api.DataConverter) error {
-		if err := validateUnreservedKeys("sub-orchestration context field", fields); err != nil {
-			return err
-		}
-		opts.contextFields = maps.Clone(fields)
-		return nil
-	}
-}
-
-// validateUnreservedKeys rejects empty keys and keys that collide with
-// reserved wire prefixes, using kind to build caller-facing error messages.
-func validateUnreservedKeys[M ~map[string]string](kind string, values M) error {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if key == "" {
-			return fmt.Errorf("%s key cannot be empty", kind)
-		}
-		if err := checkUnreservedKey(kind, key); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// checkUnreservedKey rejects caller-supplied keys that collide with the
-// reserved prefixes used to carry orchestration context on the wire.
-func checkUnreservedKey(kind, key string) error {
-	if strings.HasPrefix(key, api.ReservedContextFieldPrefix) ||
-		strings.HasPrefix(key, tagcodec.UserTagPrefix) {
-		return fmt.Errorf("%s %q uses a reserved prefix", kind, key)
-	}
-	return nil
-}
-
-// WithSubOrchestrationRetryPolicy snapshots policy when this option is created.
-// Later caller mutations do not affect sub-orchestration retries.
-func WithSubOrchestrationRetryPolicy(policy *RetryPolicy) SubOrchestratorOption {
-	if policy == nil {
-		return func(*callSubOrchestratorOptions, api.DataConverter) error { return nil }
-	}
-	snapshot := *policy
-	return func(opt *callSubOrchestratorOptions, _ api.DataConverter) error {
-		normalized, err := snapshot.Normalized()
+		err := policy.Validate()
 		if err != nil {
 			return err
 		}
-		opt.retryPolicy = &normalized
+		opt.retryPolicy = policy
 		return nil
 	}
 }
 
-func newOrchestrationContext(
-	registry *TaskRegistry,
-	id api.InstanceID,
-	oldEvents []*protos.HistoryEvent,
-	newEvents []*protos.HistoryEvent,
-	options OrchestrationOptions,
-	logger *slog.Logger,
-	metrics MetricsHooks,
-	errorProperties api.ErrorPropertiesProvider,
-	defaultVersion string,
-	converter api.DataConverter,
-	entitiesSupported bool,
-) *OrchestrationContext {
-	ctx := &OrchestrationContext{
+// NewWorkflowContext returns a new [WorkflowContext] struct with the specified parameters.
+func NewWorkflowContext(registry *TaskRegistry, id api.InstanceID, oldEvents []*protos.HistoryEvent, newEvents []*protos.HistoryEvent) *WorkflowContext {
+	return &WorkflowContext{
 		ID:                        id,
 		errorProperties:           errorProperties,
 		logger:                    logger,
@@ -292,93 +257,49 @@ func newOrchestrationContext(
 		newEvents:                 newEvents,
 		bufferedExternalEvents:    make(map[string]*list.List),
 		pendingExternalEventTasks: make(map[string]*list.List),
-		eventChannels:             make(map[string]any),
-		eventWaiters:              make(map[string]map[*coroutine]struct{}),
+		historyPatches:            make(map[string]bool),
+		appliedPatches:            make(map[string]bool),
+		encounteredPatches:        make([]string, 0),
+		logger:                    backend.DefaultLogger(),
 	}
-	ctx.maxHistoryEventsExceeded = options.MaxHistoryEvents > 0 &&
-		len(oldEvents)+len(newEvents) > options.MaxHistoryEvents
-	ctx.scope = newCancellationScope(nil)
-	return ctx
 }
 
-func (ctx *OrchestrationContext) engineContext() *OrchestrationContext {
-	if ctx.root != nil {
-		return ctx.root
+// SetLogger sets the logger used for replay diagnostics on the context.
+func (octx *WorkflowContext) SetLogger(l backend.Logger) {
+	if l != nil {
+		octx.logger = l
 	}
-	return ctx
 }
 
-// effectContext stops forced-unwind defers before they can mutate durable state.
-func (ctx *OrchestrationContext) effectContext() *OrchestrationContext {
-	engine := ctx.engineContext()
-	if engine.unwinding {
-		panic(ErrTaskBlocked)
-	}
-	return engine
-}
-
-func (ctx *OrchestrationContext) syncDerivedContexts() {
-	active := ctx.derived[:0]
-	for _, derived := range ctx.derived {
-		if derived.scope.isCanceled() {
-			continue
-		}
-		derived.ID = ctx.ID
-		derived.Name = ctx.Name
-		derived.Version = ctx.Version
-		derived.IsReplaying = ctx.IsReplaying
-		derived.CurrentTimeUtc = ctx.CurrentTimeUtc
-		derived.executionID = ctx.executionID
-		derived.scheduler = ctx.scheduler
-		active = append(active, derived)
-	}
-	ctx.derived = active
-}
-
-// WithCancel creates a child orchestration context whose tasks, nested scopes,
-// and coroutines are canceled together at the next scheduler step.
-// A child of an already-canceled scope is canceled immediately.
-// Await cleanup from an uncanceled wrapper, cancel only its body operations,
-// and join the wrapper before returning.
-func (ctx *OrchestrationContext) WithCancel() (*OrchestrationContext, func()) {
-	engine := ctx.effectContext()
-	if engine.scheduler == nil {
-		panic("cancellation scope created outside orchestrator execution")
-	}
-	child := &OrchestrationContext{
-		ID:             engine.ID,
-		Name:           engine.Name,
-		Version:        engine.Version,
-		IsReplaying:    engine.IsReplaying,
-		CurrentTimeUtc: engine.CurrentTimeUtc,
-		root:           engine,
-		scope:          newCancellationScope(ctx.scope),
-		scheduler:      engine.scheduler,
-	}
-	if !child.scope.isCanceled() {
-		engine.derived = append(engine.derived, child)
-	}
-	cancel := func() {
-		scheduler := engine.scheduler
-		if scheduler == nil {
-			panic("orchestration cancel called outside orchestrator execution")
-		}
-		if scheduler.isStopping() {
-			return
-		}
-		scheduler.mustCurrent()
-		scheduler.requestCancellation(child.scope)
-	}
-	return child, cancel
-}
-
-func (ctx *OrchestrationContext) start() (actions []*protos.OrchestratorAction) {
+func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 	ctx.historyIndex = 0
 	ctx.processedEventsThisTurn = 0
 	ctx.sequenceNumber = 0
-	ctx.newGuidCounter = 0
-	ctx.pendingActions = make(map[int32]*protos.OrchestratorAction)
-	ctx.continueAsNewFinalized = false
+	ctx.defaultDetachedWorkflowCounter = 0
+	ctx.detachedCallIndex = 0
+	ctx.recordedDetached = nil
+	for _, e := range ctx.oldEvents {
+		dw := e.GetDetachedWorkflowInstanceCreated()
+		if dw == nil {
+			continue
+		}
+		// A repeated event ID is a duplicate left by a worker that sent the
+		// spawn twice. Only the first one stands for a call.
+		if slices.ContainsFunc(ctx.recordedDetached, func(r recordedDetachedSpawn) bool {
+			return r.eventID == e.GetEventId()
+		}) {
+			continue
+		}
+		ctx.recordedDetached = append(ctx.recordedDetached, recordedDetachedSpawn{
+			eventID:    e.GetEventId(),
+			instanceID: dw.GetInstanceId(),
+		})
+	}
+	// A retried partial dispatch records an earlier spawn after a later one.
+	slices.SortStableFunc(ctx.recordedDetached, func(a, b recordedDetachedSpawn) int {
+		return cmp.Compare(a.eventID, b.eventID)
+	})
+	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
 	ctx.pendingEntityTasks = make(map[string]*completableTask)
 	ctx.clearCriticalSection()
@@ -405,47 +326,30 @@ func (ctx *OrchestrationContext) start() (actions []*protos.OrchestratorAction) 
 				failure.FromError(panicErr),
 			)
 			actions = ctx.actions()
+		} else if result != nil {
+			// Unexpected panic!
+			panic(result)
 		}
 	}()
 
-	terminal := false
-	markTerminal := func() {
-		terminal = true
-		ctx.scheduler.shutdown()
-	}
 	for {
-		if !terminal && ctx.scheduler.terminalErr != nil {
-			_ = ctx.setFailed(ctx.scheduler.terminalErr)
-			markTerminal()
-		}
-
-		if !terminal && ctx.scheduler.hasRunnable() {
-			ctx.scheduler.runNext()
-			if ctx.scheduler.terminalErr != nil {
-				continue
+		if ok, err := ctx.processNextEvent(); err != nil {
+			if api.IsUnsupportedVersionError(err) {
+				ctx.setVersionNotRegistered()
+				break
 			}
-			if ctx.scheduler.isRootCompleted() && !ctx.scheduler.rootFinalized {
-				ctx.scheduler.rootFinalized = true
-				if err := ctx.completeRootCoroutine(); err != nil {
-					_ = ctx.setFailed(err)
+			// A replay failure can surface after the workflow function already
+			// returned, for example when a spawn-then-return workflow no longer
+			// matches its history. The failure replaces the queued completion.
+			for id, a := range ctx.pendingActions {
+				if a.GetCompleteWorkflow() != nil {
+					delete(ctx.pendingActions, id)
 				}
-				markTerminal()
 			}
-			continue
-		}
-
-		ok, err := ctx.processNextEvent()
-		if err != nil {
-			_ = ctx.setFailed(err)
-			markTerminal()
+			ctx.setFailed(err)
 			break
-		}
-		if !ok {
-			if !terminal && !ctx.isSuspended && !ctx.maxEventsPerTurnExceeded &&
-				ctx.scheduler.hasChannelDeadlock() {
-				_ = ctx.setFailed(ErrOrchestrationDeadlock)
-				markTerminal()
-			}
+		} else if !ok {
+			// Workflow finished, break out of the loop and return any pending actions
 			break
 		}
 		if ctx.isTerminated && !terminal {
@@ -461,18 +365,7 @@ func (ctx *OrchestrationContext) start() (actions []*protos.OrchestratorAction) 
 	return ctx.actions()
 }
 
-func (ctx *OrchestrationContext) completeRootCoroutine() error {
-	switch {
-	case ctx.scheduler.rootErr != nil:
-		return ctx.setFailed(ctx.scheduler.rootErr)
-	case ctx.continuedAsNew:
-		return ctx.setContinuedAsNew()
-	default:
-		return ctx.setComplete(ctx.scheduler.rootResult)
-	}
-}
-
-func (ctx *OrchestrationContext) processNextEvent() (bool, error) {
+func (ctx *WorkflowContext) processNextEvent() (bool, error) {
 	e, ok := ctx.getNextHistoryEvent()
 	if !ok {
 		// No more history
@@ -486,14 +379,27 @@ func (ctx *OrchestrationContext) processNextEvent() (bool, error) {
 	return true, nil
 }
 
-func (ctx *OrchestrationContext) getNextHistoryEvent() (*protos.HistoryEvent, bool) {
-	if len(ctx.resumedEvents) > 0 {
-		next := ctx.resumedEvents[0]
-		ctx.resumedEvents = ctx.resumedEvents[1:]
-		ctx.IsReplaying = next.isReplaying
-		return next.event, true
+// awaitUntil processes history events one at a time until [done] reports true, returning nil once
+// it does. It returns any error processNextEvent reports along the way. If history runs out before
+// [done] is satisfied, awaitUntil panics with ErrTaskBlocked, the same control-flow signal Await
+// uses: this is normal for workflow functions, which must never recover from it.
+func (ctx *WorkflowContext) awaitUntil(done func() bool) error {
+	for !done() {
+		ok, err := ctx.processNextEvent()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// TODO: Need a rule about using "defer" in workflows because planned panics will invoke them unexpectedly
+			// TODO: @joshvanl: remove panic- panic is something that should
+			// _never_ be called in normal operation.
+			panic(ErrTaskBlocked)
+		}
 	}
+	return nil
+}
 
+func (ctx *WorkflowContext) getNextHistoryEvent() (*protos.HistoryEvent, bool) {
 	var historyList []*protos.HistoryEvent
 	index := ctx.historyIndex
 	switch {
@@ -546,8 +452,14 @@ func (ctx *OrchestrationContext) HistoryLimitExceeded() bool {
 	return engine.maxHistoryEventsExceeded
 }
 
-func (ctx *OrchestrationContext) processEvent(e *protos.HistoryEvent) error {
-	defer ctx.syncDerivedContexts()
+func (ctx *WorkflowContext) processEvent(e *backend.HistoryEvent) error {
+	// A terminated workflow must not process any further events; in particular
+	// it must never resume the workflow function, which would otherwise emit
+	// actions competing with the termination.
+	if ctx.isTerminated {
+		return nil
+	}
+
 	// Buffer certain events if we're in a suspended state
 	if ctx.isSuspended && (e.GetExecutionResumed() == nil && e.GetExecutionTerminated() == nil) {
 		if e.GetExecutionSuspended() != nil {
@@ -563,9 +475,17 @@ func (ctx *OrchestrationContext) processEvent(e *protos.HistoryEvent) error {
 	}
 
 	var err error = nil
-	if os := e.GetOrchestratorStarted(); os != nil {
-		// OrchestratorStarted is only used to update the current orchestration time
+	if os := e.GetWorkflowStarted(); os != nil {
+		// WorkflowStarted is only used to update the current workflow time and history patches
 		ctx.CurrentTimeUtc = e.Timestamp.AsTime()
+		if version := os.GetVersion(); version != nil {
+			for _, p := range version.GetPatches() {
+				ctx.historyPatches[p] = true
+			}
+			if version.Name != nil {
+				ctx.VersionName = ptr.Of(version.GetName())
+			}
+		}
 	} else if es := e.GetExecutionStarted(); es != nil {
 		err = ctx.onExecutionStarted(es)
 	} else if ts := e.GetTaskScheduled(); ts != nil {
@@ -573,13 +493,15 @@ func (ctx *OrchestrationContext) processEvent(e *protos.HistoryEvent) error {
 	} else if tc := e.GetTaskCompleted(); tc != nil {
 		err = ctx.onTaskCompleted(tc.TaskScheduledId, tc.Result)
 	} else if tf := e.GetTaskFailed(); tf != nil {
-		err = ctx.onTaskFailed(tf.TaskScheduledId, tf.FailureDetails)
-	} else if ts := e.GetSubOrchestrationInstanceCreated(); ts != nil {
-		err = ctx.onSubOrchestrationScheduled(e.EventId, ts)
-	} else if sc := e.GetSubOrchestrationInstanceCompleted(); sc != nil {
-		err = ctx.onTaskCompleted(sc.TaskScheduledId, sc.Result)
-	} else if sf := e.GetSubOrchestrationInstanceFailed(); sf != nil {
-		err = ctx.onTaskFailed(sf.TaskScheduledId, sf.FailureDetails)
+		err = ctx.onTaskFailed(tf)
+	} else if ts := e.GetChildWorkflowInstanceCreated(); ts != nil {
+		err = ctx.onChildWorkflowScheduled(e.EventId, ts)
+	} else if sc := e.GetChildWorkflowInstanceCompleted(); sc != nil {
+		err = ctx.onChildWorkflowCompleted(sc)
+	} else if sf := e.GetChildWorkflowInstanceFailed(); sf != nil {
+		err = ctx.onChildWorkflowFailed(sf)
+	} else if dw := e.GetDetachedWorkflowInstanceCreated(); dw != nil {
+		err = ctx.onDetachedWorkflowCreated(e.EventId, dw)
 	} else if tc := e.GetTimerCreated(); tc != nil {
 		err = ctx.onTimerCreated(e)
 	} else if tf := e.GetTimerFired(); tf != nil {
@@ -608,133 +530,115 @@ func (ctx *OrchestrationContext) processEvent(e *protos.HistoryEvent) error {
 		err = ctx.onExecutionResumed(er)
 	} else if et := e.GetExecutionTerminated(); et != nil {
 		err = ctx.onExecutionTerminated(et)
-	} else if oc := e.GetOrchestratorCompleted(); oc != nil {
+	} else if e.GetExecutionStalled() != nil {
 		// Nothing to do
-	} else if e.GetGenericEvent() != nil || e.GetExecutionRewound() != nil {
-		// Service control markers are replay no-ops.
+	} else if oc := e.GetWorkflowCompleted(); oc != nil {
+		// Nothing to do
 	} else {
 		err = fmt.Errorf("don't know how to handle event: %v", e)
 	}
 	return err
 }
 
-// SetCustomStatus stores a raw, pre-serialized custom status string.
-// Use SetCustomStatusValue to apply the configured data converter.
-func (octx *OrchestrationContext) SetCustomStatus(cs string) {
-	octx.effectContext().customStatus = cs
+func (octx *WorkflowContext) SetCustomStatus(cs string) {
+	octx.customStatus = cs
 }
 
-// SetCustomStatusValue serializes and stores a typed custom status value.
-func (octx *OrchestrationContext) SetCustomStatusValue(value any) error {
-	engine := octx.effectContext()
-	payload, err := api.SerializeData(engine.converter, value)
-	if err != nil {
-		return fmt.Errorf("failed to serialize custom status: %w", err)
-	}
-	engine.customStatus = payload
-	return nil
+// GetInput unmarshals the serialized workflow input and stores it in [v].
+func (octx *WorkflowContext) GetInput(v any) error {
+	return unmarshalData(octx.rawInput, v)
 }
 
-// SetRawCustomStatus stores a pre-serialized custom status value.
-func (octx *OrchestrationContext) SetRawCustomStatus(payload string) {
-	octx.effectContext().customStatus = payload
+// GetPropagatedHistory returns the propagated history from a parent workflow,
+// or nil if no history was propagated. The propagated history contains events
+// from the parent (and optionally ancestor) workflows that opted to propagate
+// their execution context.
+func (octx *WorkflowContext) GetPropagatedHistory() *api.PropagatedHistory {
+	return octx.propagatedHistory
 }
 
-var guidNamespace = uuid.MustParse("9e952958-5e33-4daf-827f-2fa12937b875")
-
-// NewGuid returns a deterministic UUID that is stable across orchestration replay.
-func (ctx *OrchestrationContext) NewGuid() string {
-	engine := ctx.effectContext()
-	timestamp := engine.CurrentTimeUtc.UTC().Format("2006-01-02T15:04:05.0000000Z")
-	name := fmt.Sprintf("%s_%s_%d", engine.ID, timestamp, engine.newGuidCounter)
-	engine.newGuidCounter++
-	return uuid.NewSHA1(guidNamespace, []byte(name)).String()
-}
-
-// GetInput unmarshals the serialized orchestration input and stores it in [v].
-func (octx *OrchestrationContext) GetInput(v any) error {
-	engine := octx.engineContext()
-	return unmarshalData(engine.converter, engine.rawInput, v)
+// SetPropagatedHistory sets the propagated history on the context.
+func (octx *WorkflowContext) SetPropagatedHistory(ph *api.PropagatedHistory) {
+	octx.propagatedHistory = ph
 }
 
 // CallActivity schedules an asynchronous invocation of an activity function. The [activity]
 // parameter can be either the name of an activity as a string or can be a pointer to the function
 // that implements the activity, in which case the name is obtained via reflection.
-func (ctx *OrchestrationContext) CallActivity(activity any, opts ...CallActivityOption) Task {
-	engine := ctx.effectContext()
+func (ctx *WorkflowContext) CallActivity(activity interface{}, opts ...CallActivityOption) Task {
 	options := new(callActivityOptions)
 	for _, configure := range opts {
-		if err := configure(options, engine.converter); err != nil {
-			return ctx.newFailedTask(engine, api.WrapInvalidArgument(err))
+		if err := configure.applyActivityOption(options); err != nil {
+			failedTask := newTask(ctx)
+			failedTask.fail(&protos.TaskFailureDetails{
+				ErrorType:    reflect.TypeOf(err).String(),
+				ErrorMessage: err.Error(),
+			})
+			return failedTask
 		}
 	}
-	if ctx.scope.isCanceled() {
-		return newTaskInScope(engine, ctx.scope)
+
+	if t := validateAppNamespaceRequiresAppID(ctx, options.targetAppID, options.targetAppNamespace,
+		"InvalidActivityOptions", "WithActivityAppNamespace", "WithActivityAppID"); t != nil {
+		return t
 	}
+
+	activityName := helpers.GetTaskFunctionName(activity)
 
 	if options.retryPolicy != nil {
-		retryInfo := retryTaskInfo{
-			kind:    WorkItemKindActivity,
-			name:    helpers.GetTaskFunctionName(activity),
-			version: options.versionOrInherited(engine.Version).GetValue(),
+		return ctx.internalScheduleTaskWithRetries(activityName+"-retry", ctx.CurrentTimeUtc, func(taskExecutionId string, _ bool) *completableTask {
+			return ctx.internalScheduleActivity(activityName, taskExecutionId, options)
+		}, *options.retryPolicy, func(a *protos.CreateTimerAction, execID string) {
+			a.Origin = &protos.CreateTimerAction_ActivityRetry{
+				ActivityRetry: &protos.TimerOriginActivityRetry{
+					TaskExecutionId: execID,
+				},
+			}
+		})
+	}
+
+	return ctx.internalScheduleActivity(activityName, ctx.nextTaskExecutionID(activityName), options)
+}
+
+// nextTaskExecutionID returns the TaskExecutionId for the task the workflow
+// schedules next, which runs name. It is derived from the instance ID, the
+// execution ID, the task's sequence number and name, so when a turn that was
+// not saved runs again, the task it schedules carries the ID its lost run
+// dispatched, and the backend recognises the dispatch as a repeat. The IDs are
+// only as unique as the execution ID: the backend must give every execution
+// its own, including a recreated instance, a ContinueAsNew generation and
+// each rerun, even one into an instance ID an earlier rerun used. Then no
+// other execution's tasks share an ID with this execution's. Without an
+// execution ID it is random.
+func (ctx *WorkflowContext) nextTaskExecutionID(name string) string {
+	if ctx.executionID == "" {
+		return uuid.NewString()
+	}
+	seed := fmt.Appendf(nil, "%d:%s/%d:%s/%d/%s", len(ctx.ID), ctx.ID, len(ctx.executionID), ctx.executionID, ctx.sequenceNumber, name)
+	return uuid.NewSHA1(taskExecutionIDSpace, seed).String()
+}
+
+// taskExecutionIDSpace is the UUID namespace of derived TaskExecutionIds.
+var taskExecutionIDSpace = uuid.NewSHA1(uuid.NameSpaceOID, []byte("dapr.durabletask.task-execution-id"))
+
+func (ctx *WorkflowContext) internalScheduleActivity(activityName, taskExecutionId string, options *callActivityOptions) *completableTask {
+	scheduleTaskAction := &protos.WorkflowAction{
+		Id: ctx.getNextSequenceNumber(),
+		WorkflowActionType: &protos.WorkflowAction_ScheduleTask{
+			ScheduleTask: &protos.ScheduleTaskAction{Name: activityName, TaskExecutionId: taskExecutionId, Input: options.rawInput},
+		},
+	}
+
+	if r := taskRouterFromTarget(options.targetAppID, options.targetAppNamespace); r != nil {
+		scheduleTaskAction.Router = r
+	}
+
+	if options.propagationScope != nil {
+		if st := scheduleTaskAction.GetScheduleTask(); st != nil {
+			st.HistoryPropagationScope = options.propagationScope
 		}
-		return engine.internalScheduleTaskWithRetries(engine.CurrentTimeUtc, func() Task {
-			return engine.internalScheduleActivity(activity, options, ctx.scope)
-		}, *options.retryPolicy, 0, ctx, retryInfo)
 	}
-
-	return engine.internalScheduleActivity(activity, options, ctx.scope)
-}
-
-// newFailedTask creates a completed, already-failed task in the calling context's
-// cancellation scope. Used when option validation fails before any action is scheduled.
-func (ctx *OrchestrationContext) newFailedTask(engine *OrchestrationContext, err error) Task {
-	failedTask := newTaskInScope(engine, ctx.scope)
-	failedTask.failLocal(err)
-	return failedTask
-}
-
-// Go starts a coroutine that is cooperatively scheduled with the orchestration.
-// Only one orchestration coroutine runs at a time, in monotonically increasing ID order.
-// A callback whose scope is canceled before it starts is not invoked.
-// Join children explicitly when their cleanup must finish before the root returns.
-func (ctx *OrchestrationContext) Go(fn func(ctx *OrchestrationContext)) {
-	if fn == nil {
-		panic("orchestration coroutine function must be non-nil")
-	}
-	engine := ctx.engineContext()
-	if engine.scheduler == nil {
-		panic("orchestration coroutine started outside orchestrator execution")
-	}
-	engine.scheduler.spawn(ctx, func() {
-		fn(ctx)
-	})
-}
-
-// NewWaitGroup creates a deterministic coroutine wait group.
-func (ctx *OrchestrationContext) NewWaitGroup() WaitGroup {
-	engine := ctx.engineContext()
-	if engine.scheduler == nil {
-		panic("orchestration wait group created outside orchestrator execution")
-	}
-	return newOrchestrationWaitGroup(engine.scheduler)
-}
-
-func (ctx *OrchestrationContext) internalScheduleActivity(
-	activity any,
-	options *callActivityOptions,
-	scope *cancellationScope,
-) Task {
-	if scope.isCanceled() {
-		return newTaskInScope(ctx, scope)
-	}
-	scheduleTaskAction := helpers.NewScheduleTaskAction(
-		ctx.getNextSequenceNumber(),
-		helpers.GetTaskFunctionName(activity),
-		options.rawInput,
-		options.versionOrInherited(ctx.Version))
-	scheduleTaskAction.GetScheduleTask().Tags = contextprop.Encode(
-		ctx.contextFields, mergeStringMaps(ctx.orchestrationTags, options.tags))
+	scheduleTaskAction.GetScheduleTask().Priority = options.priority
 
 	ctx.pendingActions[scheduleTaskAction.Id] = scheduleTaskAction
 
@@ -746,254 +650,253 @@ func (ctx *OrchestrationContext) internalScheduleActivity(
 	return task
 }
 
-func (ctx *OrchestrationContext) CallSubOrchestrator(orchestrator any, opts ...SubOrchestratorOption) Task {
-	engine := ctx.effectContext()
-	if engine.criticalSectionID != "" {
-		return ctx.newFailedTask(engine, fmt.Errorf("sub-orchestrations cannot be started while holding entity locks"))
-	}
-	options := new(callSubOrchestratorOptions)
+func (ctx *WorkflowContext) CallChildWorkflow(workflow interface{}, opts ...ChildWorkflowOption) Task {
+	options := new(callChildWorkflowOptions)
 	for _, configure := range opts {
-		if err := configure(options, engine.converter); err != nil {
-			return ctx.newFailedTask(engine, api.WrapInvalidArgument(err))
+		if err := configure.applyChildWorkflowOption(options); err != nil {
+			failedTask := newTask(ctx)
+			failedTask.fail(&protos.TaskFailureDetails{
+				ErrorType:    reflect.TypeOf(err).String(),
+				ErrorMessage: err.Error(),
+			})
+			return failedTask
 		}
 	}
-	if ctx.scope.isCanceled() {
-		return newTaskInScope(engine, ctx.scope)
+
+	if t := validateAppNamespaceRequiresAppID(ctx, options.targetAppID, options.targetAppNamespace,
+		"InvalidChildWorkflowOptions", "WithChildWorkflowAppNamespace", "WithChildWorkflowAppID"); t != nil {
+		return t
 	}
+
+	workflowName := helpers.GetTaskFunctionName(workflow)
 
 	if options.retryPolicy != nil {
-		retryInfo := retryTaskInfo{
-			kind:    WorkItemKindOrchestration,
-			name:    helpers.GetTaskFunctionName(orchestrator),
-			version: options.versionOrDefault(engine.defaultVersion).GetValue(),
+		// Compute the first child's instance ID for the timer origin.
+		// Each retry still gets its own instance ID from the applier.
+		firstInstanceID := options.instanceID
+		if firstInstanceID == "" {
+			firstInstanceID = helpers.GenerateChildWorkflowInstanceID(string(ctx.ID), ctx.sequenceNumber)
 		}
-		return engine.internalScheduleTaskWithRetries(engine.CurrentTimeUtc, func() Task {
-			return engine.internalCallSubOrchestrator(orchestrator, options, ctx.scope)
-		}, *options.retryPolicy, 0, ctx, retryInfo)
+		return ctx.internalScheduleTaskWithRetries(workflowName+"-retry", ctx.CurrentTimeUtc, func(_ string, isRetry bool) *completableTask {
+			// On retry attempts (2nd onward) carry the first attempt's instance
+			// ID so the runtime can record it on the resulting
+			// ChildWorkflowInstanceCreatedEvent and consumers can correlate the
+			// retry chain. The first attempt carries nothing.
+			if isRetry {
+				return ctx.internalCallChildWorkflow(workflowName, options, &firstInstanceID)
+			}
+			return ctx.internalCallChildWorkflow(workflowName, options, nil)
+		}, *options.retryPolicy, func(a *protos.CreateTimerAction, _ string) {
+			a.Origin = &protos.CreateTimerAction_ChildWorkflowRetry{
+				ChildWorkflowRetry: &protos.TimerOriginChildWorkflowRetry{
+					InstanceId: firstInstanceID,
+				},
+			}
+		})
 	}
 
-	return engine.internalCallSubOrchestrator(orchestrator, options, ctx.scope)
+	return ctx.internalCallChildWorkflow(workflowName, options, nil)
 }
 
-func (ctx *OrchestrationContext) internalCallSubOrchestrator(
-	orchestrator any,
-	options *callSubOrchestratorOptions,
-	scope *cancellationScope,
-) Task {
-	if scope.isCanceled() {
-		return newTaskInScope(ctx, scope)
+// internalCallChildWorkflow schedules a child workflow. retryParentInstanceID,
+// when non-nil, is the instance ID of the first attempt in this child's retry
+// chain; it is set only on retry attempts (2nd onward) and is persisted by the
+// runtime onto the ChildWorkflowInstanceCreatedEvent for retry-chain correlation.
+func (ctx *WorkflowContext) internalCallChildWorkflow(workflowName string, options *callChildWorkflowOptions, retryParentInstanceID *string) *completableTask {
+	createChildWorkflow := &protos.CreateChildWorkflowAction{
+		Name:          workflowName,
+		Input:         options.rawInput,
+		InstanceId:    options.instanceID,
+		InheritedTags: options.inheritedTags,
+		Priority:      options.priority,
 	}
-	createSubOrchestrationAction := helpers.NewCreateSubOrchestrationAction(
-		ctx.getNextSequenceNumber(),
-		helpers.GetTaskFunctionName(orchestrator),
-		options.instanceID,
-		options.rawInput,
-		options.versionOrDefault(ctx.defaultVersion),
-	)
-	createSubOrchestrationAction.GetCreateSubOrchestration().Tags = contextprop.Encode(
-		mergeStringMaps(ctx.contextFields, options.contextFields),
-		mergeStringMaps(ctx.orchestrationTags, options.tags),
-	)
-	if createSubOrchestrationAction.GetCreateSubOrchestration().GetInstanceId() == "" {
-		createSubOrchestrationAction.GetCreateSubOrchestration().InstanceId = fmt.Sprintf(
-			"%s:%04x",
-			ctx.ID,
-			createSubOrchestrationAction.Id,
-		)
+	if retryParentInstanceID != nil {
+		createChildWorkflow.RetryParentInstanceInfo = &protos.RetryParentInstanceInfo{
+			InstanceID: *retryParentInstanceID,
+		}
 	}
-	ctx.pendingActions[createSubOrchestrationAction.Id] = createSubOrchestrationAction
+	createChildWorkflowAction := &protos.WorkflowAction{
+		Id: ctx.getNextSequenceNumber(),
+		WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{
+			CreateChildWorkflow: createChildWorkflow,
+		},
+	}
 
-	task := newTaskInScope(ctx, scope)
-	task.taskName = createSubOrchestrationAction.GetCreateSubOrchestration().GetName()
-	task.taskVersion = createSubOrchestrationAction.GetCreateSubOrchestration().GetVersion().GetValue()
-	task.taskID = createSubOrchestrationAction.Id
-	ctx.pendingTasks[createSubOrchestrationAction.Id] = task
+	if r := taskRouterFromTarget(options.targetAppID, options.targetAppNamespace); r != nil {
+		createChildWorkflowAction.Router = r
+	}
+
+	if options.propagationScope != nil {
+		if cw := createChildWorkflowAction.GetCreateChildWorkflow(); cw != nil {
+			cw.HistoryPropagationScope = options.propagationScope
+		}
+	}
+
+	ctx.pendingActions[createChildWorkflowAction.Id] = createChildWorkflowAction
+
+	task := newTask(ctx)
+	ctx.pendingTasks[createChildWorkflowAction.Id] = task
 	return task
 }
 
-func (ctx *OrchestrationContext) internalScheduleTaskWithRetries(
-	initialAttempt time.Time,
-	schedule func() Task,
-	policy RetryPolicy,
-	retryCount int,
-	owner *OrchestrationContext,
-	retryInfo retryTaskInfo,
-) Task {
-	result := newTaskInScope(ctx, owner.scope)
-	attempt := schedule()
-	ctx.scheduler.spawn(owner, func() {
-		current := attempt
-		count := retryCount
+// internalScheduleTaskWithRetries schedules [schedule]'s first attempt immediately and returns a
+// plain *completableTask for the whole retry chain. The chain advances -- deciding whether a failed
+// attempt retries, arming its backoff timer, scheduling the next attempt -- only when the returned
+// task is polled (by Await or Select), never as a side effect of history alone: an attempt nobody
+// observes stays failed and retries no further. A decode error from Await(v) on a successful
+// attempt is returned as-is and never triggers a retry, and polling a chain that has already
+// completed or failed (a second Await, or a Select that still includes it) is a no-op that never
+// starts another chain. Both differ from the Await-driven design this replaced, and histories it
+// recorded in either state do not replay.
+func (ctx *WorkflowContext) internalScheduleTaskWithRetries(name string, initialAttempt time.Time, schedule func(taskExecutionId string, isRetry bool) *completableTask, policy RetryPolicy, setTimerOrigin func(*protos.CreateTimerAction, string)) Task {
+	outer := newTask(ctx)
+	taskExecutionId := ctx.nextTaskExecutionID(name)
+	current := schedule(taskExecutionId, false)
+	retryCount := 0
+	var timer *completableTask
+
+	// giveUp completes outer with the current attempt's terminal state. A canceled attempt has no
+	// failureDetails, so it must propagate as a cancellation rather than as a nil-error success.
+	giveUp := func() {
+		if current.isCanceled {
+			outer.cancel()
+			return
+		}
+		outer.fail(current.failureDetails)
+	}
+
+	outer.advance = func() {
+		if outer.isCompleted {
+			return
+		}
 		for {
-			err := current.Await(nil)
-			if err == nil {
-				result.completeFrom(current, nil)
-				return
-			}
-			if count+1 >= policy.MaxAttempts {
-				result.completeFrom(current, err)
-				return
-			}
-
-			nextDelay := computeNextDelay(ctx.CurrentTimeUtc, policy, count, initialAttempt, err)
-			if nextDelay == 0 {
-				result.completeFrom(current, err)
-				return
-			}
-			ctx.reportRetry(retryInfo, count+1, policy, nextDelay, err)
-			if timerErr := ctx.createTimerInternal(nextDelay, owner.scope).Await(nil); timerErr != nil {
-				if errors.Is(timerErr, ErrTaskCanceled) {
-					result.cancel()
-				} else {
-					result.failLocal(errors.Join(timerErr, err))
+			if timer != nil {
+				if !timer.isCompleted {
+					return
 				}
+				// Observing the fired timer is itself what schedules the next attempt, and its
+				// action's sequence number is assigned here -- at the same point Await/Select's
+				// poll notices the timer fired -- matching where the previous, Await-driven retry
+				// design allocated it, so replay stays compatible with histories recorded before
+				// retries became pollable.
+				current = schedule(taskExecutionId, true)
+				timer = nil
+				retryCount++
+				continue
+			}
+
+			if !current.isCompleted {
 				return
 			}
-			count++
-			current = schedule()
+
+			// TaskExecutionId reflects what's recorded on this attempt's TaskScheduled/
+			// TaskCompleted/TaskFailed history events, which is what must be threaded into the
+			// next attempt and its backoff timer's origin so replay stays deterministic. A
+			// canceled attempt has no execution id of its own (nothing cancels activity/child
+			// tasks today, so this is currently unreachable, but cancellation must not erase the
+			// chain's carried id for whichever future attempt comes next).
+			if id := current.TaskExecutionId(); id != "" {
+				taskExecutionId = id
+			}
+
+			err := current.completionError()
+			if err == nil {
+				outer.complete(current.rawResult)
+				return
+			}
+			outer.taskExecutionId = taskExecutionId
+
+			if retryCount+1 >= policy.MaxAttempts {
+				giveUp()
+				return
+			}
+			nextDelay := computeNextDelay(ctx.CurrentTimeUtc, policy, retryCount, initialAttempt, err)
+			if nextDelay == 0 {
+				giveUp()
+				return
+			}
+
+			var action *protos.CreateTimerAction
+			timer, action = ctx.createTimerInternal(&name, nextDelay)
+			setTimerOrigin(action, taskExecutionId)
+			return
 		}
-	})
-	return result
+	}
+
+	return outer
 }
 
-func (t *completableTask) completeFrom(source Task, fallback error) {
-	state, ok := taskState(source)
-	if !ok {
-		if fallback != nil {
-			t.failLocal(fallback)
-		} else {
-			t.complete(nil)
-		}
-		return
-	}
-	t.taskName = state.taskName
-	t.taskVersion = state.taskVersion
-	t.taskID = state.taskID
-	t.entityID = state.entityID
-	t.entityOperation = state.entityOperation
-	switch {
-	case state.failureDetails != nil:
-		t.fail(state.failureDetails)
-	case state.localErr != nil:
-		t.failLocal(state.localErr)
-	case state.isCanceled:
-		t.cancel()
-	default:
-		t.complete(state.rawResult)
-	}
-}
-
-// computeNextDelay returns the delay before the next retry attempt, or zero to
-// stop retrying. Every input is derived from replayed history, so the same
-// failure event always yields the same decision. A delay that would push the
-// next attempt past RetryTimeout stops the retries instead.
 func computeNextDelay(currentTimeUtc time.Time, policy RetryPolicy, attempt int, firstAttempt time.Time, err error) time.Duration {
-	if errors.Is(err, ErrTaskCanceled) {
-		return 0
-	}
-	details := failureDetailsFromError(err)
-	if details == nil || details.NonRetriable() {
-		return 0
-	}
-	totalRetryTime := currentTimeUtc.Sub(firstAttempt)
-	if totalRetryTime < 0 {
-		totalRetryTime = 0
-	}
-	remaining := time.Duration(math.MaxInt64)
-	if policy.RetryTimeout != math.MaxInt64 {
-		remaining = firstAttempt.Add(policy.RetryTimeout).Sub(currentTimeUtc)
-		if remaining <= 0 {
-			return 0
+	if policy.Handle(err) {
+		isExpired := false
+		if policy.RetryTimeout != math.MaxInt64 {
+			isExpired = currentTimeUtc.After(firstAttempt.Add(policy.RetryTimeout))
+		}
+		if !isExpired {
+			nextDelayMs := float64(policy.InitialRetryInterval.Milliseconds()) * math.Pow(policy.BackoffCoefficient, float64(attempt))
+			if nextDelayMs < float64(policy.MaxRetryInterval.Milliseconds()) {
+				return time.Duration(int64(nextDelayMs) * int64(time.Millisecond))
+			}
+			return policy.MaxRetryInterval
 		}
 	}
-	if policy.Handle != nil && !policy.Handle(RetryContext{
-		LastAttemptNumber: attempt + 1,
-		LastFailure:       details,
-		TotalRetryTime:    totalRetryTime,
-	}) {
-		return 0
-	}
-	nextDelay := min(policy.InitialRetryInterval, policy.MaxRetryInterval)
-	if attempt != 0 && policy.BackoffCoefficient != 1 {
-		scaled := float64(policy.InitialRetryInterval) * math.Pow(policy.BackoffCoefficient, float64(attempt))
-		nextDelay = policy.MaxRetryInterval
-		// Cap before converting to avoid overflow; a positive backoff must not
-		// underflow to the zero sentinel that stops retries.
-		if scaled < float64(nextDelay) {
-			nextDelay = max(time.Nanosecond, time.Duration(scaled))
-		}
-	}
-	if nextDelay > remaining {
-		return 0
-	}
-	return nextDelay
+	return 0
 }
 
 // CreateTimer schedules a durable timer that expires after the specified delay.
-func (ctx *OrchestrationContext) CreateTimer(delay time.Duration) Task {
-	engine := ctx.effectContext()
-	if ctx.scope.isCanceled() {
-		return newTaskInScope(engine, ctx.scope)
+func (ctx *WorkflowContext) CreateTimer(delay time.Duration, opts ...CreateTimerOption) Task {
+	options := new(createTimerOptions)
+	for _, configure := range opts {
+		if err := configure(options); err != nil {
+			failedTask := newTask(ctx)
+			failedTask.fail(&protos.TaskFailureDetails{
+				ErrorType:    reflect.TypeOf(err).String(),
+				ErrorMessage: err.Error(),
+			})
+			return failedTask
+		}
 	}
-	return engine.createTimerInternal(delay, ctx.scope)
+	task, _ := ctx.createTimerInternal(options.name, delay)
+	return task
 }
 
-func (ctx *OrchestrationContext) createTimerInternal(
-	delay time.Duration,
-	scope *cancellationScope,
-) *completableTask {
-	if scope.isCanceled() {
-		return newTaskInScope(ctx, scope)
+func (ctx *WorkflowContext) createTimerInternal(name *string, delay time.Duration) (*completableTask, *protos.CreateTimerAction) {
+	fireAt := ctx.CurrentTimeUtc.Add(delay)
+	createTimer := &protos.CreateTimerAction{
+		FireAt: timestamppb.New(fireAt),
+		Name:   name,
+		Origin: &protos.CreateTimerAction_CreateTimer{
+			CreateTimer: &protos.TimerOriginCreateTimer{},
+		},
 	}
-
-	logicalTimer := newTaskInScope(ctx, scope)
-	deadline := ctx.CurrentTimeUtc.Add(delay)
-	if err := timestamppb.New(deadline).CheckValid(); err != nil {
-		logicalTimer.failLocal(api.WrapInvalidArgument(fmt.Errorf("timer deadline %v is out of range: %w", deadline, err)))
-		return logicalTimer
+	timerAction := &protos.WorkflowAction{
+		Id: ctx.getNextSequenceNumber(),
+		WorkflowActionType: &protos.WorkflowAction_CreateTimer{
+			CreateTimer: createTimer,
+		},
 	}
+	ctx.pendingActions[timerAction.Id] = timerAction
 
-	var scheduleNextChunk func()
-	scheduleNextChunk = func() {
-		if logicalTimer.isCompleted || (ctx.scheduler != nil && ctx.scheduler.isStopping()) {
-			return
-		}
-
-		fireAt := deadline
-		isFinalChunk := true
-		maximumInterval := ctx.orchestrationOptions.MaximumTimerInterval
-		if deadline.Sub(ctx.CurrentTimeUtc) > maximumInterval {
-			fireAt = ctx.CurrentTimeUtc.Add(maximumInterval)
-			isFinalChunk = false
-		}
-		chunk := ctx.createTimerAction(fireAt, scope)
-		chunk.onCompleted(func() {
-			if logicalTimer.isCompleted {
-				return
-			}
-			// A pre-splitting worker recorded the logical deadline as one timer.
-			// If replay reaches that historical TimerFired event, CurrentTimeUtc
-			// is already at or beyond the deadline and no intermediate chunk may
-			// consume the next sequence number.
-			if isFinalChunk ||
-				(!chunk.timerFireAt.IsZero() && !deadline.After(chunk.timerFireAt)) ||
-				!deadline.After(ctx.CurrentTimeUtc) ||
-				chunk.isCanceled || chunk.localErr != nil || chunk.failureDetails != nil {
-				logicalTimer.completeFrom(chunk, nil)
-				return
-			}
-			scheduleNextChunk()
-		})
-	}
-	scheduleNextChunk()
-	return logicalTimer
+	task := newTask(ctx)
+	ctx.pendingTasks[timerAction.Id] = task
+	return task, createTimer
 }
 
-func (ctx *OrchestrationContext) createTimerAction(
-	fireAt time.Time,
-	scope *cancellationScope,
-) *completableTask {
-	timerAction := helpers.NewCreateTimerAction(ctx.getNextSequenceNumber(), fireAt)
+func (ctx *WorkflowContext) createExternalEventTimerInternal(eventName string, fireAt time.Time) *completableTask {
+	timerAction := &protos.WorkflowAction{
+		Id: ctx.getNextSequenceNumber(),
+		WorkflowActionType: &protos.WorkflowAction_CreateTimer{
+			CreateTimer: &protos.CreateTimerAction{
+				FireAt: timestamppb.New(fireAt),
+				Name:   &eventName,
+				Origin: &protos.CreateTimerAction_ExternalEvent{
+					ExternalEvent: &protos.TimerOriginExternalEvent{
+						Name: eventName,
+					},
+				},
+			},
+		},
+	}
 	ctx.pendingActions[timerAction.Id] = timerAction
 
 	task := newTaskInScope(ctx, scope)
@@ -1001,7 +904,7 @@ func (ctx *OrchestrationContext) createTimerAction(
 	return task
 }
 
-// WaitForSingleEvent creates a task that is completed only after an event named [eventName] is received by this orchestration
+// WaitForSingleEvent creates a task that is completed only after an event named [eventName] is received by this workflow
 // or when the specified timeout expires.
 //
 // The [timeout] parameter can be used to define a timeout for receiving the event. If the timeout expires before the
@@ -1010,18 +913,22 @@ func (ctx *OrchestrationContext) createTimerAction(
 // of zero returns a canceled task if the event isn't already available in the history. Use a negative Duration to
 // wait indefinitely for the event to be received.
 //
-// Orchestrators can wait for the same event name multiple times, so waiting for multiple events with the same name
-// is allowed. Each event received by an orchestrator will complete just one task returned by this method. Live
-// waiters use LIFO ordering, so the newest waiter receives the next event. Events buffered before any waiter exists
-// retain FIFO arrival order. This ordering is part of the deterministic replay contract.
+// Workflows can wait for the same event name multiple times, so waiting for multiple events with the same name
+// is allowed. Each event received by an workflow will complete just one task returned by this method.
+//
+// A task returned by this method that is passed to [WorkflowContext.Select] but loses -- another
+// candidate completes first -- is not retired: it remains queued for its event name. If the
+// workflow then calls WaitForSingleEvent again for that same name (for example, re-selecting in a
+// loop after handling the winner) the two tasks queue in call order, and the next matching event
+// completes whichever of them is oldest, not necessarily the one just created. A loop over Select
+// that discards losing tasks between iterations can therefore end up permanently waiting on a task
+// no later iteration still holds a reference to. To race the same event name across iterations
+// safely, carry every losing task forward into the next Select call instead of creating a new one
+// for a name still pending.
 //
 // Note that event names are case-insensitive.
-func (ctx *OrchestrationContext) WaitForSingleEvent(eventName string, timeout time.Duration) Task {
-	engine := ctx.effectContext()
-	task := newTaskInScope(engine, ctx.scope)
-	if ctx.scope.isCanceled() {
-		return task
-	}
+func (ctx *WorkflowContext) WaitForSingleEvent(eventName string, timeout time.Duration) Task {
+	task := newTask(ctx)
 	key := strings.ToUpper(eventName)
 	if buffered, ok := engine.takeBufferedEvent(key); ok {
 		// An event with this name arrived already and can be consumed immediately.
@@ -1041,231 +948,180 @@ func (ctx *OrchestrationContext) WaitForSingleEvent(eventName string, timeout ti
 			engine.removePendingEventTask(key, taskElement)
 		})
 
+		var fireAt time.Time
 		if timeout > 0 {
-			engine.createTimerInternal(timeout, ctx.scope).onCompleted(func() {
-				task.cancel()
-			})
+			fireAt = ctx.CurrentTimeUtc.Add(timeout)
+		} else {
+			fireAt = externalEventIndefiniteFireAt
 		}
-	}
-	return task
-}
-
-// CallEntity sends an operation request to an entity and waits for its response.
-func (ctx *OrchestrationContext) CallEntity(entityID api.EntityID, operationName string, opts ...callEntityOption) Task {
-	engine := ctx.effectContext()
-	if engine.isTerminated || ctx.scope.isCanceled() {
-		task := newTaskInScope(engine, ctx.scope)
-		task.cancel()
-		return task
-	}
-	if !engine.entitiesSupported {
-		return ctx.newFailedTask(engine, errEntitiesUnsupported)
-	}
-	options := new(callEntityOptions)
-	for _, configure := range opts {
-		if err := configure(options, engine.converter); err != nil {
-			return ctx.newFailedTask(engine, api.WrapInvalidArgument(err))
-		}
-	}
-	if err := helpers.ValidateEntityName(entityID.Name); err != nil {
-		return ctx.newFailedTask(engine, api.WrapInvalidArgument(err))
-	}
-	if operationName == "" {
-		return ctx.newFailedTask(engine, api.WrapInvalidArgument(errors.New("entity operation name must not be empty")))
-	}
-	entityKey := entityID.String()
-	if engine.criticalSectionID != "" {
-		if engine.criticalSectionAvailable == nil {
-			return ctx.newFailedTask(engine, fmt.Errorf("entity lock acquisition is still pending"))
-		}
-		available, locked := engine.criticalSectionAvailable[entityKey]
-		if !locked {
-			return ctx.newFailedTask(engine, fmt.Errorf("entity %s is not part of the current critical section", entityKey))
-		}
-		if !available {
-			return ctx.newFailedTask(engine, fmt.Errorf("entity %s already has an outstanding call in the current critical section", entityKey))
-		}
-		engine.criticalSectionAvailable[entityKey] = false
-	}
-
-	requestID := ctx.NewGuid()
-	action := helpers.NewEntityOperationCalledAction(
-		engine.getNextSequenceNumber(),
-		requestID,
-		entityKey,
-		string(engine.ID),
-		engine.executionID,
-		operationName,
-		options.rawInput,
-	)
-	engine.pendingActions[action.Id] = action
-	task := newTaskInScope(engine, ctx.scope)
-	task.entityID = entityID
-	task.entityOperation = operationName
-	engine.pendingEntityTasks[requestID] = task
-	if sectionID := engine.criticalSectionID; sectionID != "" {
-		task.onCompleted(func() {
-			if engine.criticalSectionID == sectionID && engine.criticalSectionAvailable != nil {
-				engine.criticalSectionAvailable[entityKey] = true
+		ctx.createExternalEventTimerInternal(eventName, fireAt).onCompleted(func() {
+			if task.isCompleted {
+				// The event won the race: the task was already completed by
+				// onExternalEventRaised and deregistered. Nothing cancels the
+				// durable timer, so its TimerFired still arrives later; it must
+				// not cancel the delivered result, nor touch
+				// pendingExternalEventTasks, where this key may now belong to a
+				// newer waiter on the same event name.
+				return
+			}
+			task.cancel()
+			if taskList.Len() > 1 {
+				taskList.Remove(taskElement)
+			} else {
+				delete(ctx.pendingExternalEventTasks, key)
 			}
 		})
 	}
 	return task
 }
 
-// SignalEntity sends a fire-and-forget entity operation.
-func (ctx *OrchestrationContext) SignalEntity(entityID api.EntityID, operationName string, opts ...signalEntityOption) error {
-	engine := ctx.effectContext()
-	if engine.isTerminated || ctx.scope.isCanceled() {
-		return ErrTaskCanceled
-	}
-	if !engine.entitiesSupported {
-		return errEntitiesUnsupported
-	}
-	options := new(signalEntityOptions)
-	for _, configure := range opts {
-		if err := configure(options, engine.converter); err != nil {
-			return api.WrapInvalidArgument(err)
-		}
-	}
-	if err := helpers.ValidateEntityName(entityID.Name); err != nil {
-		return api.WrapInvalidArgument(err)
-	}
-	if operationName == "" {
-		return api.WrapInvalidArgument(errors.New("entity operation name must not be empty"))
-	}
-	entityKey := entityID.String()
-	if engine.criticalSectionID != "" && engine.criticalSectionAvailable != nil {
-		if _, locked := engine.criticalSectionAvailable[entityKey]; locked {
-			return fmt.Errorf("signals to locked entity %s are not allowed inside a critical section", entityKey)
-		}
+// Select blocks until the first of the given [tasks] completes and returns its index. Once Select
+// returns, callers should call Await on the task at the returned index to obtain its result or
+// error; the remaining tasks are left pending and may still be selected or awaited later (for
+// example, in a loop that repeatedly selects over the tasks that have not yet completed) -- doing so
+// is required, not optional, for a losing [WorkflowContext.WaitForSingleEvent] task: see its doc
+// comment for why discarding one instead of carrying it forward can hang a later Select on the same
+// event name.
+//
+// Select polls the given tasks' completion state after each history event is processed, so if more
+// than one of them is found completed at the same time -- whether because they were already
+// completed before Select was called, or because a single history event completed several of them
+// at once (possible when a batch of events buffered during a suspended execution is replayed) --
+// the one with the lowest index wins; this is the only tie-break rule Select ever applies. When two
+// or more of the given tasks are retry-configured and both become newly failed within the same
+// poll, their backoff timers are still allocated in argument order, not simultaneously.
+//
+// Select requires at least one task and returns an error if no tasks are given, if any task is nil,
+// or if any task was not obtained from this same WorkflowContext (e.g. via CallActivity, CreateTimer,
+// or WaitForSingleEvent, with or without a retry policy) -- a task from a different WorkflowContext
+// can never complete from this context's point of view, which would otherwise block the workflow
+// indefinitely with no diagnostic. A Task not created by a WorkflowContext method is rejected with
+// ErrTaskNotSelectable.
+//
+// Like Await, Select may panic with ErrTaskBlocked as the panic value when none of the tasks have
+// completed and there is no further history to process. This is normal control flow for workflow
+// functions, which must never recover from such panics.
+func (ctx *WorkflowContext) Select(tasks ...Task) (int, error) {
+	if len(tasks) == 0 {
+		return -1, errors.New("Select requires at least one task")
 	}
 
-	action := helpers.NewEntityOperationSignaledAction(
-		engine.getNextSequenceNumber(),
-		ctx.NewGuid(),
-		entityKey,
-		operationName,
-		options.rawInput,
-		options.scheduledTime,
-	)
-	engine.pendingActions[action.Id] = action
-	engine.trace.RecordEntitySignal(action, entityID, engine.IsReplaying)
-	return nil
+	completable := make([]*completableTask, len(tasks))
+	for i, t := range tasks {
+		if t == nil {
+			return -1, fmt.Errorf("task at index %d is nil", i)
+		}
+		// Every Task this package hands out, including retry-configured ones (see
+		// internalScheduleTaskWithRetries), is backed by *completableTask; this only fails for a
+		// Task implementation from outside the package.
+		ct, ok := t.(*completableTask)
+		if !ok {
+			return -1, fmt.Errorf("task at index %d: %w", i, ErrTaskNotSelectable)
+		}
+		if ct.workflowCtx != ctx {
+			return -1, fmt.Errorf("task at index %d belongs to a different WorkflowContext", i)
+		}
+		completable[i] = ct
+	}
+
+	// Every candidate is polled on every check, not just until the first completed one is found:
+	// skipping a later candidate's pollCompleted call would skip its advance too (see
+	// internalScheduleTaskWithRetries), leaving a retry candidate's backoff timer allocated on
+	// whatever later poll happens to reach it instead of here -- making its action sequence number
+	// depend on which candidate happened to win, rather than only on argument order and history, the
+	// same way plain tasks already behave. A single history event can also complete more than one
+	// candidate at once (e.g. onExecutionResumed replaying a batch buffered during a suspension), so
+	// ties still go to the lowest index.
+	winner := -1
+	if err := ctx.awaitUntil(func() bool {
+		for i, ct := range completable {
+			if ct.pollCompleted() && winner < 0 {
+				winner = i
+			}
+		}
+		return winner >= 0
+	}); err != nil {
+		return -1, err
+	}
+	return winner, nil
 }
 
-// LockEntities acquires an ordered critical section over a set of entities.
-// If cancellation follows a committed request, critical-section restrictions
-// remain in effect until the eventual grant is received and automatically released.
-func (ctx *OrchestrationContext) LockEntities(entityIDs ...api.EntityID) (func(), error) {
-	engine := ctx.effectContext()
-	if engine.isTerminated || ctx.scope.isCanceled() {
-		return nil, ErrTaskCanceled
+func (ctx *WorkflowContext) ContinueAsNew(newInput any, options ...ContinueAsNewOption) {
+	ctx.continuedAsNew = true
+	ctx.continuedAsNewInput = newInput
+	for _, option := range options {
+		option(ctx)
 	}
-	if !engine.entitiesSupported {
-		return nil, errEntitiesUnsupported
-	}
-	if engine.criticalSectionID != "" {
-		return nil, fmt.Errorf("nested entity critical sections are not supported")
-	}
-	if len(entityIDs) == 0 {
-		return nil, fmt.Errorf("at least one entity is required for a critical section")
-	}
-	lockSet := make([]string, 0, len(entityIDs))
-	seen := make(map[string]struct{}, len(entityIDs))
-	for _, entityID := range entityIDs {
-		if err := helpers.ValidateEntityName(entityID.Name); err != nil {
-			return nil, err
-		}
-		key := entityID.String()
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		lockSet = append(lockSet, key)
-	}
-	sort.Strings(lockSet)
+}
 
-	criticalSectionID := ctx.NewGuid()
-	action := helpers.NewEntityLockRequestedAction(
-		engine.getNextSequenceNumber(),
-		criticalSectionID,
-		string(engine.ID),
-		lockSet,
-	)
-	engine.pendingActions[action.Id] = action
-	engine.criticalSectionID = criticalSectionID
-	engine.criticalSectionLocks = append([]string(nil), lockSet...)
-	engine.criticalSectionRequestCommitted = false
-	lockTask := newTaskInScope(engine, ctx.scope)
-	engine.pendingEntityTasks[criticalSectionID] = lockTask
-	if err := lockTask.Await(nil); err != nil {
-		if engine.criticalSectionID == criticalSectionID {
-			delete(engine.pendingEntityTasks, criticalSectionID)
-			// Coroutines run before subsequent history markers. A request may
-			// already be committed even though its marker has not been replayed.
-			if !engine.criticalSectionRequestCommitted {
-				engine.criticalSectionRequestCommitted = engine.hasHistoricalEntityLockRequest(action.Id, criticalSectionID)
-			}
-			if engine.criticalSectionRequestCommitted {
-				// The lock set is acquired sequentially. Keep the critical
-				// section reserved until the full grant makes releasing safe.
-				engine.criticalSectionAbandoned = true
-			} else {
-				delete(engine.pendingActions, action.Id)
-				engine.clearCriticalSection()
-			}
-		}
+func (ctx *WorkflowContext) IsPatched(patchName string) bool {
+	isPatched := ctx.isPatched(patchName)
+	if isPatched {
+		ctx.encounteredPatches = append(ctx.encounteredPatches, patchName)
+	}
+	return isPatched
+}
+
+func (ctx *WorkflowContext) isPatched(patchName string) bool {
+	if patched, exists := ctx.appliedPatches[patchName]; exists {
+		return patched
+	}
+
+	if ctx.historyPatches[patchName] {
+		ctx.appliedPatches[patchName] = true
+		return true
+	}
+
+	totalEvents := len(ctx.oldEvents) + len(ctx.newEvents)
+	if ctx.historyIndex < totalEvents {
+		// We're not at the end of the history stream, we assume the previous used the unpatched version
+		ctx.appliedPatches[patchName] = false
+		return false
+	}
+
+	// We're at the end of the history stream, we can run the patched version and save the decision for next rerun
+	ctx.appliedPatches[patchName] = true
+	return true
+}
+
+func (ctx *WorkflowContext) getWorkflow(es *protos.ExecutionStartedEvent) (Workflow, error) {
+	workflow, version, err := ctx.registry.ResolveWorkflow(es.Name, ctx.VersionName)
+	if err != nil {
 		return nil, err
 	}
-	engine.criticalSectionAvailable = make(map[string]bool, len(lockSet))
-	for _, entity := range lockSet {
-		engine.criticalSectionAvailable[entity] = true
+	if version != nil {
+		ctx.VersionName = version
 	}
-
-	released := false
-	return func() {
-		if released {
-			return
-		}
-		if engine.scheduler != nil && engine.scheduler.isStopping() {
-			return
-		}
-		released = true
-		engine.releaseCriticalSection(criticalSectionID)
-	}, nil
+	return workflow, nil
 }
 
-// IsInCriticalSection reports whether the orchestration currently holds entity locks.
-func (ctx *OrchestrationContext) IsInCriticalSection() bool {
-	return ctx.engineContext().criticalSectionID != ""
-}
-
-// ContinueAsNew requests a new execution when the root coroutine finishes.
-func (ctx *OrchestrationContext) ContinueAsNew(newInput any, options ...ContinueAsNewOption) {
-	engine := ctx.effectContext()
-	engine.continuedAsNew = true
-	engine.continuedAsNewInput = newInput
-	for _, option := range options {
-		option(engine)
-	}
-}
-
-// SendEvent sends an event to another orchestration instance as part of the
-// current durable orchestration transaction.
-func (ctx *OrchestrationContext) SendEvent(instanceID api.InstanceID, eventName string, payload any) error {
-	engine := ctx.effectContext()
-	raw, err := marshalData(engine.converter, payload)
+func (ctx *WorkflowContext) onExecutionStarted(es *protos.ExecutionStartedEvent) error {
+	workflow, err := ctx.getWorkflow(es)
 	if err != nil {
-		return fmt.Errorf("failed to marshal event payload: %w", err)
+		return err
 	}
-	if engine.isTerminated || ctx.scope.isCanceled() {
-		return ErrTaskCanceled
+	ctx.Name = es.Name
+	ctx.executionID = es.GetWorkflowInstance().GetExecutionId().GetValue()
+	if es.Input != nil {
+		ctx.rawInput = []byte(es.Input.Value)
 	}
-	action := helpers.NewSendEventAction(string(instanceID), eventName, wrapperspb.String(string(raw)))
-	action.Id = engine.getNextSequenceNumber()
-	engine.pendingActions[action.Id] = action
-	engine.trace.RecordSendEvent(action, engine.IsReplaying)
+
+	output, appError := workflow(ctx)
+
+	if appError != nil {
+		err = ctx.setFailed(appError)
+	} else if ctx.continuedAsNew {
+		err = ctx.setContinuedAsNew()
+	} else {
+		err = ctx.setComplete(output)
+	}
+
+	if appError == nil && err != nil {
+		completionErr := fmt.Errorf("failed to complete the workflow: %w", err)
+		if err2 := ctx.setFailed(completionErr); err2 != nil {
+			return completionErr
+		}
+	}
 	return nil
 }
 
@@ -1294,14 +1150,18 @@ func (ctx *OrchestrationContext) onExecutionStarted(es *protos.ExecutionStartedE
 	return ctx.scheduler.startRoot(orchestrator)
 }
 
-func (ctx *OrchestrationContext) onTaskScheduled(taskID int32, ts *protos.TaskScheduledEvent) error {
-	action, ok := ctx.pendingActions[taskID]
-	scheduled := action.GetScheduleTask()
-	if !ok || scheduled == nil ||
-		!strings.EqualFold(scheduled.GetName(), ts.GetName()) ||
-		!versionsMatchReplayHistory(scheduled.GetVersion(), ts.GetVersion(), ctx.Version) {
+func (ctx *WorkflowContext) onTaskScheduled(taskID int32, ts *protos.TaskScheduledEvent) error {
+	a, ok := ctx.pendingActions[taskID]
+	if !ok || a.GetScheduleTask() == nil {
+		// Tolerate histories from before WaitForExternalEvent started emitting
+		// a synthetic timer for negative timeouts.
+		if ctx.dropOptionalExternalEventTimerAt(taskID) {
+			a, ok = ctx.pendingActions[taskID]
+		}
+	}
+	if !ok || a.GetScheduleTask() == nil {
 		return fmt.Errorf(
-			"a previous execution called CallActivity for '%s' with version '%s' and sequence number %d at this point in the orchestration logic, but the current execution doesn't have a matching action",
+			"a previous execution called CallActivity for '%s' and sequence number %d at this point in the workflow logic, but the current execution doesn't have this action with this sequence number",
 			ts.Name,
 			ts.GetVersion().GetValue(),
 			taskID,
@@ -1311,12 +1171,11 @@ func (ctx *OrchestrationContext) onTaskScheduled(taskID int32, ts *protos.TaskSc
 	return nil
 }
 
-func (ctx *OrchestrationContext) onTaskCompleted(taskID int32, result *wrapperspb.StringValue) error {
+func (ctx *WorkflowContext) onTaskCompleted(tc *protos.TaskCompletedEvent) error {
+	taskID := tc.TaskScheduledId
 	task, ok := ctx.pendingTasks[taskID]
 	if !ok {
-		// TODO: This could be a duplicate event or it could be a non-deterministic orchestration.
-		//       Duplicate events should be handled gracefully with a warning. Otherwise, the
-		//       orchestration should probably fail with an error.
+		ctx.logger.Warnf("%v: ignoring TaskCompleted for id %d: no pending activity with that id", ctx.ID, taskID)
 		return nil
 	}
 	delete(ctx.pendingTasks, taskID)
@@ -1329,29 +1188,34 @@ func (ctx *OrchestrationContext) onTaskCompleted(taskID int32, result *wrappersp
 	return nil
 }
 
-func (ctx *OrchestrationContext) onTaskFailed(taskID int32, details *protos.TaskFailureDetails) error {
+func (ctx *WorkflowContext) onTaskFailed(tf *protos.TaskFailedEvent) error {
+	taskID := tf.TaskScheduledId
 	task, ok := ctx.pendingTasks[taskID]
 	if !ok {
-		// TODO: This could be a duplicate event or it could be a non-deterministic orchestration.
-		//       Duplicate events should be handled gracefully with a warning. Otherwise, the
-		//       orchestration should probably fail with an error.
+		ctx.logger.Warnf("%v: ignoring TaskFailed for id %d: no pending activity with that id", ctx.ID, taskID)
 		return nil
 	}
 	delete(ctx.pendingTasks, taskID)
 
+	// Set before fail() so TaskExecutionId() already reflects this event's value for anything that
+	// observes the task's completion afterward (e.g. a retry chain's advance, polled later by
+	// Await/Select).
+	task.taskExecutionId = tf.TaskExecutionId
 	// completing a task will resume the corresponding Await() call
 	task.fail(details)
 	return nil
 }
 
-func (ctx *OrchestrationContext) onSubOrchestrationScheduled(taskID int32, ts *protos.SubOrchestrationInstanceCreatedEvent) error {
-	action, ok := ctx.pendingActions[taskID]
-	scheduled := action.GetCreateSubOrchestration()
-	if !ok || scheduled == nil ||
-		!strings.EqualFold(scheduled.GetName(), ts.GetName()) ||
-		!versionsMatchReplayHistory(scheduled.GetVersion(), ts.GetVersion(), ctx.defaultVersion) {
+func (ctx *WorkflowContext) onChildWorkflowScheduled(taskID int32, ts *protos.ChildWorkflowInstanceCreatedEvent) error {
+	a, ok := ctx.pendingActions[taskID]
+	if !ok || a.GetCreateChildWorkflow() == nil {
+		if ctx.dropOptionalExternalEventTimerAt(taskID) {
+			a, ok = ctx.pendingActions[taskID]
+		}
+	}
+	if !ok || a.GetCreateChildWorkflow() == nil {
 		return fmt.Errorf(
-			"a previous execution called CallSubOrchestrator for '%s' with version '%s' and sequence number %d at this point in the orchestration logic, but the current execution doesn't have a matching action",
+			"a previous execution called CallChildWorkflow for '%s' and sequence number %d at this point in the workflow logic, but the current execution doesn't have this action with this sequence number",
 			ts.Name,
 			ts.GetVersion().GetValue(),
 			taskID,
@@ -1361,22 +1225,49 @@ func (ctx *OrchestrationContext) onSubOrchestrationScheduled(taskID int32, ts *p
 	return nil
 }
 
-func versionsMatchReplayHistory(
-	scheduled *wrapperspb.StringValue,
-	historical *wrapperspb.StringValue,
-	legacyDefault string,
-) bool {
-	if strings.EqualFold(scheduled.GetValue(), historical.GetValue()) {
-		return true
+func (ctx *WorkflowContext) onChildWorkflowCompleted(soc *protos.ChildWorkflowInstanceCompletedEvent) error {
+	taskID := soc.TaskScheduledId
+	task, ok := ctx.pendingTasks[taskID]
+	if !ok {
+		ctx.logger.Warnf("%v: ignoring ChildWorkflowInstanceCompleted for id %d: no pending child workflow with that id", ctx.ID, taskID)
+		return nil
 	}
-	// A nil historical version predates version inheritance/defaulting. A non-nil
-	// empty wrapper is an explicit unversioned selection and must still mismatch.
-	return historical == nil &&
-		legacyDefault != "" &&
-		strings.EqualFold(scheduled.GetValue(), legacyDefault)
+	delete(ctx.pendingTasks, taskID)
+
+	// completing a task will resume the corresponding Await() call
+	if soc.Result != nil {
+		task.complete([]byte(soc.Result.Value))
+	} else {
+		task.complete(nil)
+	}
+	return nil
 }
 
-func (ctx *OrchestrationContext) onTimerCreated(e *protos.HistoryEvent) error {
+func (ctx *WorkflowContext) onChildWorkflowFailed(sof *protos.ChildWorkflowInstanceFailedEvent) error {
+	taskID := sof.TaskScheduledId
+	task, ok := ctx.pendingTasks[taskID]
+	if !ok {
+		ctx.logger.Warnf("%v: ignoring ChildWorkflowInstanceFailed for id %d: no pending child workflow with that id", ctx.ID, taskID)
+		return nil
+	}
+	delete(ctx.pendingTasks, taskID)
+
+	// completing a task will resume the corresponding Await() call
+	task.fail(sof.FailureDetails)
+	return nil
+}
+
+func (ctx *WorkflowContext) onTimerCreated(e *protos.HistoryEvent) error {
+	tc := e.GetTimerCreated()
+	// If the pending action at this position is an optional external-event
+	// timer but the incoming TimerCreated event is something else (e.g. a
+	// real CreateTimer-origin timer emitted by pre-patch code), drop the
+	// optional timer and shift later pending ids down so we match correctly.
+	if a, ok := ctx.pendingActions[e.EventId]; ok &&
+		isOptionalExternalEventTimerAction(a) &&
+		!isOptionalExternalEventTimerCreatedEvent(tc) {
+		ctx.dropOptionalExternalEventTimerAt(e.EventId)
+	}
 	if a, ok := ctx.pendingActions[e.EventId]; !ok || a.GetCreateTimer() == nil {
 		return fmt.Errorf(
 			"a previous execution called CreateTimer with sequence number %d, but the current execution doesn't have this action with this sequence number",
@@ -1387,13 +1278,11 @@ func (ctx *OrchestrationContext) onTimerCreated(e *protos.HistoryEvent) error {
 	return nil
 }
 
-func (ctx *OrchestrationContext) onTimerFired(tf *protos.TimerFiredEvent) error {
+func (ctx *WorkflowContext) onTimerFired(tf *protos.TimerFiredEvent) error {
 	timerID := tf.TimerId
 	task, ok := ctx.pendingTasks[timerID]
 	if !ok {
-		// TODO: This could be a duplicate event or it could be a non-deterministic orchestration.
-		//       Duplicate events should be handled gracefully with a warning. Otherwise, the
-		//       orchestration should probably fail with an error.
+		ctx.logger.Warnf("%v: ignoring TimerFired for id %d: no pending timer with that id", ctx.ID, timerID)
 		return nil
 	}
 	delete(ctx.pendingTasks, timerID)
@@ -1406,7 +1295,7 @@ func (ctx *OrchestrationContext) onTimerFired(tf *protos.TimerFiredEvent) error 
 	return nil
 }
 
-func (ctx *OrchestrationContext) onExternalEventRaised(e *protos.HistoryEvent) error {
+func (ctx *WorkflowContext) onExternalEventRaised(e *protos.HistoryEvent) error {
 	er := e.GetEventRaised()
 	key := strings.ToUpper(er.GetName())
 	// Once continue-as-new is finalized, no waiter of this execution can run
@@ -1434,129 +1323,40 @@ func (ctx *OrchestrationContext) onExternalEventRaised(e *protos.HistoryEvent) e
 	return nil
 }
 
-func (ctx *OrchestrationContext) onEventSent(eventID int32, event *protos.EventSentEvent) error {
-	action, ok := ctx.pendingActions[eventID]
-	sent := action.GetSendEvent()
-	if !ok || sent == nil ||
-		sent.GetInstance().GetInstanceId() != event.GetInstanceId() ||
-		sent.GetName() != event.GetName() ||
-		sent.GetData().GetValue() != event.GetInput().GetValue() {
-		return fmt.Errorf(
-			"a previous execution sent event %q to %q with sequence number %d, but the current execution doesn't have this action",
-			event.GetName(),
-			event.GetInstanceId(),
-			eventID,
-		)
-	}
-	delete(ctx.pendingActions, eventID)
-	ctx.trace.ConfirmSendEvent(eventID, ctx.IsReplaying)
-	return nil
-}
-
-func (ctx *OrchestrationContext) peekBufferedEvent(key string) (*bufferedEvent, bool) {
-	eventList, ok := ctx.bufferedExternalEvents[key]
-	if !ok || eventList.Len() == 0 {
-		return nil, false
-	}
-	return eventList.Front().Value.(*bufferedEvent), true
-}
-
-func (ctx *OrchestrationContext) takeBufferedEvent(key string) (*bufferedEvent, bool) {
-	ctx.effectContext()
-	eventList, ok := ctx.bufferedExternalEvents[key]
-	if !ok || eventList.Len() == 0 {
-		return nil, false
-	}
-	next := eventList.Front()
-	event := next.Value.(*bufferedEvent)
-	eventList.Remove(next)
-	if eventList.Len() == 0 {
-		delete(ctx.bufferedExternalEvents, key)
-	}
-	return event, true
-}
-
-// removePendingEventTask removes one waiting task from the named list, dropping
-// the list entirely once it becomes empty.
-func (ctx *OrchestrationContext) removePendingEventTask(key string, element *list.Element) {
-	taskList, ok := ctx.pendingExternalEventTasks[key]
-	if !ok {
-		return
-	}
-	taskList.Remove(element)
-	if taskList.Len() == 0 {
-		delete(ctx.pendingExternalEventTasks, key)
-	}
-}
-
-func (ctx *OrchestrationContext) addEventWaiter(key string, co *coroutine) {
-	waiters, ok := ctx.eventWaiters[key]
-	if !ok {
-		waiters = make(map[*coroutine]struct{})
-		ctx.eventWaiters[key] = waiters
-	}
-	waiters[co] = struct{}{}
-}
-
-func (ctx *OrchestrationContext) removeEventWaiter(key string, co *coroutine) {
-	waiters, ok := ctx.eventWaiters[key]
-	if !ok {
-		return
-	}
-	delete(waiters, co)
-	if len(waiters) == 0 {
-		delete(ctx.eventWaiters, key)
-	}
-}
-
-func (ctx *OrchestrationContext) onExecutionSuspended(er *protos.ExecutionSuspendedEvent) error {
+func (ctx *WorkflowContext) onExecutionSuspended(er *protos.ExecutionSuspendedEvent) error {
 	ctx.isSuspended = true
 	return nil
 }
 
-func (ctx *OrchestrationContext) onExecutionResumed(er *protos.ExecutionResumedEvent) error {
+func (ctx *WorkflowContext) onExecutionResumed(er *protos.ExecutionResumedEvent) error {
 	ctx.isSuspended = false
-	ctx.resumedEvents = append(ctx.resumedEvents, ctx.suspendedEvents...)
+	for _, e := range ctx.suspendedEvents {
+		if err := ctx.processEvent(e); err != nil {
+			return err
+		}
+	}
 	ctx.suspendedEvents = nil
 	return nil
 }
 
-func (ctx *OrchestrationContext) onExecutionTerminated(et *protos.ExecutionTerminatedEvent) error {
+func (ctx *WorkflowContext) onExecutionTerminated(et *protos.ExecutionTerminatedEvent) error {
 	ctx.isTerminated = true
-	// Termination wins over suspension: clearing the flag lets the completion
-	// action be emitted and discards events that can no longer be processed.
-	ctx.isSuspended = false
-	ctx.suspendedEvents = nil
-	// Termination can arrive in the same work item that lets the root coroutine
-	// complete naturally. Keep exactly one terminal action, with termination
-	// taking precedence over the pending natural completion.
-	ctx.clearCompletionActions()
+	for id, a := range ctx.pendingActions {
+		co := a.GetCompleteWorkflow()
+		if co == nil {
+			continue
+		}
+		if co.WorkflowStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
+			// ContinueAsNew must never override a terminate.
+			delete(ctx.pendingActions, id)
+			break
+		}
+		// A completion recorded before the terminate wins, matching the
+		// behavior across work items where a completed workflow drops
+		// subsequent terminate events.
+		return nil
+	}
 	return ctx.setCompleteInternal(et.Input, protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED, nil)
-}
-
-func (ctx *OrchestrationContext) onEntityOperationSent(eventID int32, requestID string) error {
-	action, ok := ctx.pendingActions[eventID]
-	if !ok {
-		return fmt.Errorf("entity operation %q does not match pending action %d", requestID, eventID)
-	}
-	message := action.GetSendEntityMessage()
-	if message == nil {
-		return fmt.Errorf("entity operation %q does not match pending action %d", requestID, eventID)
-	}
-	sentRequestID := ""
-	if called := message.GetEntityOperationCalled(); called != nil {
-		sentRequestID = called.RequestId
-	} else if signaled := message.GetEntityOperationSignaled(); signaled != nil {
-		sentRequestID = signaled.RequestId
-	}
-	if sentRequestID != requestID {
-		return fmt.Errorf("entity operation request ID changed from %q to %q", sentRequestID, requestID)
-	}
-	if message.GetEntityOperationSignaled() != nil {
-		ctx.trace.ConfirmEntitySignal(eventID, ctx.IsReplaying)
-	}
-	delete(ctx.pendingActions, eventID)
-	return nil
 }
 
 func (ctx *OrchestrationContext) onEntityOperationCompleted(event *protos.EntityOperationCompletedEvent) error {
@@ -1642,10 +1442,11 @@ func (ctx *OrchestrationContext) takePendingEntityTask(requestID string) *comple
 	return task
 }
 
-func (ctx *OrchestrationContext) setComplete(output any) error {
+func (ctx *WorkflowContext) setComplete(output any) error {
+	status := protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED
 	var rawOutput *wrapperspb.StringValue
 	if output != nil {
-		bytes, err := marshalData(ctx.converter, output)
+		bytes, err := marshalData(output)
 		if err != nil {
 			return fmt.Errorf("failed to serialize output: %w", err)
 		}
@@ -1654,110 +1455,23 @@ func (ctx *OrchestrationContext) setComplete(output any) error {
 	return ctx.setCompleteInternal(rawOutput, protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED, nil)
 }
 
-func (ctx *OrchestrationContext) setFailed(appError error) error {
-	ctx.clearCompletionActions()
-	provider := ctx.errorProperties
-	if errors.Is(appError, api.ErrTaskNotRegistered) {
-		provider = nil
+func (ctx *WorkflowContext) setFailed(appError error) error {
+	fd := &protos.TaskFailureDetails{
+		ErrorType:    reflect.TypeOf(appError).String(),
+		ErrorMessage: appError.Error(),
 	}
-	return ctx.setCompleteInternal(
-		nil,
-		protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
-		failure.FromError(appError, provider),
-	)
-}
-
-func (ctx *OrchestrationContext) enforceHistoryLimit() {
-	ctx.clearCompletionActions()
-	unprocessedEventCount := len(ctx.unprocessedExternalEvents())
-	handler := ctx.orchestrationOptions.OnHistoryLimitExceeded
-	if handler == nil {
-		_ = ctx.setHistoryLimitFailed(ctx.newHistoryLimitError(nil))
-		return
-	}
-
-	input, err := invokeHistoryLimitHandler(handler, HistoryLimitInfo{
-		InstanceID:            ctx.ID,
-		OrchestrationName:     ctx.Name,
-		OrchestrationVersion:  ctx.Version,
-		HistoryLength:         ctx.HistoryLength(),
-		MaxHistoryEvents:      ctx.orchestrationOptions.MaxHistoryEvents,
-		UnprocessedEventCount: unprocessedEventCount,
-		SerializedInput:       string(ctx.rawInput),
-		Converter:             ctx.converter,
-	})
-	if err != nil {
-		_ = ctx.setHistoryLimitFailed(ctx.newHistoryLimitError(err))
-		return
-	}
-
-	ctx.continuedAsNew = true
-	ctx.continuedAsNewInput = input
-	ctx.saveBufferedExternalEvents = true
-	if maxHistoryEvents := ctx.orchestrationOptions.MaxHistoryEvents; maxHistoryEvents > 0 &&
-		2+unprocessedEventCount > maxHistoryEvents {
-		_ = ctx.setHistoryLimitFailed(ctx.newHistoryLimitError(fmt.Errorf(
-			"continue-as-new would retain %d external event(s) and exceed MaxHistoryEvents=%d",
-			unprocessedEventCount,
-			maxHistoryEvents,
-		)))
-		return
-	}
-	if err := ctx.setContinuedAsNew(); err != nil {
-		_ = ctx.setHistoryLimitFailed(ctx.newHistoryLimitError(err))
-	}
-}
-
-func invokeHistoryLimitHandler(handler HistoryLimitHandler, info HistoryLimitInfo) (input any, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("panic: %v", recovered)
-		}
-	}()
-	return handler(info)
-}
-
-func (ctx *OrchestrationContext) newHistoryLimitError(policyError error) *HistoryLimitError {
-	return &HistoryLimitError{
-		InstanceID:       ctx.ID,
-		HistoryLength:    ctx.HistoryLength(),
-		MaxHistoryEvents: ctx.orchestrationOptions.MaxHistoryEvents,
-		PolicyError:      policyError,
-	}
-}
-
-func (ctx *OrchestrationContext) setHistoryLimitFailed(err error) error {
-	ctx.continuedAsNew = false
-	ctx.clearCompletionActions()
-	return ctx.setCompleteInternal(
-		nil,
-		protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
-		failure.FromError(err, ctx.errorProperties),
-	)
-}
-
-func (ctx *OrchestrationContext) clearCompletionActions() {
-	ctx.continueAsNewFinalized = false
-	for id, action := range ctx.pendingActions {
-		if action.GetCompleteOrchestration() != nil {
-			delete(ctx.pendingActions, id)
-		}
-	}
-}
-
-func (ctx *OrchestrationContext) hasCompletionAction() bool {
-	for _, action := range ctx.pendingActions {
-		if action.GetCompleteOrchestration() != nil {
-			return true
-		}
+	failedStatus := protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED
+	if err := ctx.setCompleteInternal(nil, failedStatus, fd); err != nil {
+		return err
 	}
 	return false
 }
 
-func (ctx *OrchestrationContext) setContinuedAsNew() error {
+func (ctx *WorkflowContext) setContinuedAsNew() error {
+	status := protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW
 	var newRawInput *wrapperspb.StringValue
 	if ctx.continuedAsNewInput != nil {
-		bytes, err := marshalData(ctx.converter, ctx.continuedAsNewInput)
+		bytes, err := marshalData(ctx.continuedAsNewInput)
 		if err != nil {
 			return fmt.Errorf("failed to serialize continue-as-new payload: %w", err)
 		}
@@ -1770,27 +1484,24 @@ func (ctx *OrchestrationContext) setContinuedAsNew() error {
 	)
 }
 
-func (ctx *OrchestrationContext) setCompleteInternal(
+func (ctx *WorkflowContext) setCompleteInternal(
 	rawResult *wrapperspb.StringValue,
 	status protos.OrchestrationStatus,
 	failureDetails *protos.TaskFailureDetails,
 ) error {
 	ctx.releaseCriticalSection(ctx.criticalSectionID)
 	sequenceNumber := ctx.getNextSequenceNumber()
-	completedAction := helpers.NewCompleteOrchestrationAction(
-		sequenceNumber,
-		status,
-		rawResult,
-		nil, // carryoverEvents is assigned later
-		failureDetails,
-	)
-	completed := completedAction.GetCompleteOrchestration()
-	if status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
-		completed.NewVersion = ctx.continuedAsNewVersion
-		completed.Tags = contextprop.Encode(ctx.contextFields, ctx.orchestrationTags)
-	} else {
-		completed.Tags = tagcodec.EncodeUserTags(ctx.orchestrationTags)
+	completedAction := &protos.WorkflowAction{
+		Id: sequenceNumber,
+		WorkflowActionType: &protos.WorkflowAction_CompleteWorkflow{
+			CompleteWorkflow: &protos.CompleteWorkflowAction{
+				WorkflowStatus: status,
+				Result:         rawResult,
+				FailureDetails: failureDetails,
+			},
+		},
 	}
+
 	ctx.pendingActions[sequenceNumber] = completedAction
 	ctx.continueAsNewFinalized = status == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW
 	return nil
@@ -1820,66 +1531,169 @@ func (ctx *OrchestrationContext) clearCriticalSection() {
 	ctx.criticalSectionAbandoned = false
 }
 
-func (ctx *OrchestrationContext) getNextSequenceNumber() int32 {
-	ctx.effectContext()
+func (ctx *WorkflowContext) setVersionNotRegistered() error {
+	sequenceNumber := ctx.getNextSequenceNumber()
+	ctx.pendingActions[sequenceNumber] = &protos.WorkflowAction{
+		Id: sequenceNumber,
+		WorkflowActionType: &protos.WorkflowAction_WorkflowVersionNotAvailable{
+			WorkflowVersionNotAvailable: &protos.WorkflowVersionNotAvailableAction{},
+		},
+	}
+	return nil
+}
+
+func (ctx *WorkflowContext) getNextSequenceNumber() int32 {
 	current := ctx.sequenceNumber
 	ctx.sequenceNumber++
 	return current
 }
 
-func (ctx *OrchestrationContext) actions() []*protos.OrchestratorAction {
-	if ctx.isSuspended {
+// isOptionalExternalEventTimerAction reports whether the given pending workflow
+// action is a synthetic timer emitted by WaitForExternalEvent with a
+// negative timeout. Such timers were not created by earlier releases and
+// must be dropped when replaying a history produced by one of those releases
+// so sequence-number determinism is preserved.
+func isOptionalExternalEventTimerAction(a *protos.WorkflowAction) bool {
+	if a == nil {
+		return false
+	}
+	ct := a.GetCreateTimer()
+	if ct == nil || ct.GetExternalEvent() == nil {
+		return false
+	}
+	fa := ct.GetFireAt()
+	if fa == nil {
+		return false
+	}
+	return fa.AsTime().Equal(externalEventIndefiniteFireAt)
+}
+
+// isOptionalExternalEventTimerCreatedEvent reports whether a TimerCreated
+// history event was emitted for a synthetic external-event timer. When a
+// TimerCreated event matches both sides (pending action and history event),
+// the replay is of a history already produced by the current release and the
+// optional timer should be matched normally rather than shifted out.
+func isOptionalExternalEventTimerCreatedEvent(tc *protos.TimerCreatedEvent) bool {
+	if tc == nil || tc.GetExternalEvent() == nil {
+		return false
+	}
+	fa := tc.GetFireAt()
+	if fa == nil {
+		return false
+	}
+	return fa.AsTime().Equal(externalEventIndefiniteFireAt)
+}
+
+// dropOptionalExternalEventTimerAt removes the optional pending CreateTimer
+// action/task (if any) at ID atID and shifts every later pending action and
+// pending task id down by one. This lets the SDK tolerate replaying a
+// history that was produced before WaitForExternalEvent started emitting a
+// synthetic CreateTimer action for negative timeouts. Returns true if an
+// optional timer was removed.
+func (ctx *WorkflowContext) dropOptionalExternalEventTimerAt(atID int32) bool {
+	a, ok := ctx.pendingActions[atID]
+	if !ok || !isOptionalExternalEventTimerAction(a) {
+		return false
+	}
+
+	delete(ctx.pendingActions, atID)
+	delete(ctx.pendingTasks, atID)
+
+	// Collect later ids and shift them down, ascending so reinsertion is stable.
+	actionIDs := make([]int32, 0, len(ctx.pendingActions))
+	for id := range ctx.pendingActions {
+		if id > atID {
+			actionIDs = append(actionIDs, id)
+		}
+	}
+	sort.Slice(actionIDs, func(i, j int) bool { return actionIDs[i] < actionIDs[j] })
+	for _, id := range actionIDs {
+		act := ctx.pendingActions[id]
+		delete(ctx.pendingActions, id)
+		act.Id = id - 1
+		ctx.pendingActions[id-1] = act
+	}
+
+	taskIDs := make([]int32, 0, len(ctx.pendingTasks))
+	for id := range ctx.pendingTasks {
+		if id > atID {
+			taskIDs = append(taskIDs, id)
+		}
+	}
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
+	for _, id := range taskIDs {
+		t := ctx.pendingTasks[id]
+		delete(ctx.pendingTasks, id)
+		ctx.pendingTasks[id-1] = t
+	}
+
+	ctx.sequenceNumber--
+	return true
+}
+
+func (ctx *WorkflowContext) actions() []*protos.WorkflowAction {
+	// A suspended workflow returns no actions, unless it was terminated while
+	// suspended: the termination action must still be emitted.
+	if ctx.isSuspended && !ctx.isTerminated {
 		return nil
 	}
 
-	actions := make([]*protos.OrchestratorAction, 0, len(ctx.pendingActions))
-	for id := int32(0); id < ctx.sequenceNumber; id++ {
-		a, ok := ctx.pendingActions[id]
-		if !ok {
+	var actions []*protos.WorkflowAction
+	for _, a := range ctx.pendingActions {
+		// A terminated workflow must not start any new work: emit only the
+		// completion action and keep everything else withheld, in particular
+		// tasks and timers that suspension had suppressed before the
+		// terminate arrived.
+		if ctx.isTerminated && a.GetCompleteWorkflow() == nil {
 			continue
 		}
 		actions = append(actions, a)
-		// ContinueAsNew intent survives a later failure or termination, so check
-		// the completion's actual status before carrying events forward.
-		if co := a.GetCompleteOrchestration(); co != nil && ctx.saveBufferedExternalEvents &&
-			co.GetOrchestrationStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW {
-			co.CarryoverEvents = append(co.CarryoverEvents, ctx.unprocessedExternalEvents()...)
+		if ctx.continuedAsNew && ctx.saveBufferedExternalEvents {
+			if co := a.GetCompleteWorkflow(); co != nil {
+				for _, eventList := range ctx.bufferedExternalEvents {
+					for item := eventList.Front(); item != nil; item = item.Next() {
+						e := item.Value.(*protos.HistoryEvent)
+						co.CarryoverEvents = append(co.CarryoverEvents, e)
+					}
+				}
+			}
 		}
 	}
+	sort.Slice(actions, func(i, j int) bool {
+		return actions[i].Id < actions[j].Id
+	})
 	return actions
 }
 
-func (ctx *OrchestrationContext) unprocessedExternalEvents() []*protos.HistoryEvent {
-	buffered := make([]*bufferedEvent, 0)
-	for _, eventList := range ctx.bufferedExternalEvents {
-		for item := eventList.Front(); item != nil; item = item.Next() {
-			buffered = append(buffered, item.Value.(*bufferedEvent))
-		}
+// taskRouterFromTarget builds the routing envelope shared by activity and
+// child-workflow scheduling. Returns nil when the call is local (no target
+// app ID). Cross-namespace routing requires both target app ID and
+// namespace; the caller validates that invariant via
+// validateAppNamespaceRequiresAppID before reaching here.
+func taskRouterFromTarget(targetAppID, targetAppNamespace *string) *protos.TaskRouter {
+	if targetAppID == nil {
+		return nil
 	}
-	sort.Slice(buffered, func(i, j int) bool {
-		return buffered[i].order < buffered[j].order
+	r := &protos.TaskRouter{TargetAppID: ptr.Of(*targetAppID)}
+	if targetAppNamespace != nil {
+		r.TargetAppNamespace = ptr.Of(*targetAppNamespace)
+	}
+	return r
+}
+
+// validateAppNamespaceRequiresAppID enforces the documented invariant that
+// a target namespace must be paired with a target app ID. Returns a failed
+// task tagged with errorType when the invariant is violated, otherwise
+// nil. Activity and child-workflow scheduling share this check; the option
+// names differ between the two call sites which is why they are passed in.
+func validateAppNamespaceRequiresAppID(ctx *WorkflowContext, targetAppID, targetAppNamespace *string, errorType, nsOptName, appIDOptName string) Task {
+	if targetAppNamespace == nil || targetAppID != nil {
+		return nil
+	}
+	failedTask := newTask(ctx)
+	failedTask.fail(&protos.TaskFailureDetails{
+		ErrorType:    errorType,
+		ErrorMessage: nsOptName + " requires " + appIDOptName + " to also be set",
 	})
-
-	events := make([]*protos.HistoryEvent, 0, len(buffered))
-	for _, event := range buffered {
-		events = append(events, event.event)
-	}
-	for _, event := range ctx.resumedEvents {
-		if event.event.GetEventRaised() != nil {
-			events = append(events, event.event)
-		}
-	}
-	for _, event := range ctx.suspendedEvents {
-		if event.event.GetEventRaised() != nil {
-			events = append(events, event.event)
-		}
-	}
-
-	firstUnprocessedNewEvent := max(ctx.historyIndex-len(ctx.oldEvents), 0)
-	for _, event := range ctx.newEvents[firstUnprocessedNewEvent:] {
-		if event.GetEventRaised() != nil {
-			events = append(events, event)
-		}
-	}
-	return events
+	return failedTask
 }

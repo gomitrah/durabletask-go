@@ -3,365 +3,194 @@ package task
 import (
 	"context"
 	"fmt"
-	"log/slog"
-	"maps"
-	"runtime/debug"
-	"strings"
 	"time"
 
-	"github.com/microsoft/durabletask-go/api"
-	"github.com/microsoft/durabletask-go/internal/dttrace"
-	"github.com/microsoft/durabletask-go/internal/failure"
-	"github.com/microsoft/durabletask-go/internal/helpers"
-	"github.com/microsoft/durabletask-go/internal/protos"
-	"github.com/microsoft/durabletask-go/internal/tagcodec"
-	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
 )
 
 type taskExecutor struct {
-	Registry                 *TaskRegistry
-	versioning               *VersioningOptions
-	orchestratorNotFound     OrchestratorNotFoundStrategy
-	orchestrationOptions     OrchestrationOptions
-	logger                   *slog.Logger
-	metrics                  MetricsHooks
-	contextFields            api.ContextFields
-	errorProperties          api.ErrorPropertiesProvider
-	converter                api.DataConverter
-	unversionedOrchestrators map[string]struct{}
-	unversionedActivities    map[string]struct{}
+	Registry *TaskRegistry
+	logger   backend.Logger
 }
 
-// TaskExecutorOption configures the in-memory task executor.
-type TaskExecutorOption func(*taskExecutor)
+// NewTaskExecutor returns a [backend.Executor] implementation that executes workflow and activity functions in-memory.
+func NewTaskExecutor(registry *TaskRegistry) backend.Executor {
+	return NewTaskExecutorWithLogger(registry, backend.DefaultLogger())
+}
 
-// OrchestratorNotFoundStrategy determines whether missing orchestrators fail or reject work items.
-type OrchestratorNotFoundStrategy int
-
-const (
-	// OrchestratorNotFoundFail completes the orchestration with an OrchestratorTaskNotFound failure.
-	OrchestratorNotFoundFail OrchestratorNotFoundStrategy = iota
-	// OrchestratorNotFoundReject abandons the work item so another worker or deployment can process it.
-	OrchestratorNotFoundReject
-)
-
-// WithVersioning configures version-aware orchestration and activity dispatch.
-func WithVersioning(options VersioningOptions) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.versioning = &options
+// NewTaskExecutorWithLogger is NewTaskExecutor with a caller-supplied logger
+// used for replay diagnostics.
+func NewTaskExecutorWithLogger(registry *TaskRegistry, logger backend.Logger) backend.Executor {
+	if logger == nil {
+		logger = backend.DefaultLogger()
+	}
+	return &taskExecutor{
+		Registry: registry,
+		logger:   logger,
 	}
 }
 
-// WithUnversionedOrchestratorNames allows named system orchestrators to bypass
-// worker version matching when their work item explicitly selects no version.
-func WithUnversionedOrchestratorNames(names ...string) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		addUnversionedTaskNames(&executor.unversionedOrchestrators, names)
-	}
-}
-
-// WithUnversionedActivityNames allows named system activities to bypass worker
-// version matching when their work item explicitly selects no version. System
-// orchestrations run unversioned, and an activity inherits its caller's version,
-// so their activities are dispatched unversioned as well.
-func WithUnversionedActivityNames(names ...string) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		addUnversionedTaskNames(&executor.unversionedActivities, names)
-	}
-}
-
-func addUnversionedTaskNames(allowed *map[string]struct{}, names []string) {
-	if *allowed == nil {
-		*allowed = make(map[string]struct{}, len(names))
-	}
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" {
-			(*allowed)[strings.ToLower(name)] = struct{}{}
-		}
-	}
-}
-
-func allowsUnversionedTask(allowed map[string]struct{}, name, version string) bool {
-	if version != "" {
-		return false
-	}
-	_, ok := allowed[strings.ToLower(name)]
-	return ok
-}
-
-// WithErrorPropertiesProvider configures custom durable failure properties.
-func WithErrorPropertiesProvider(provider api.ErrorPropertiesProvider) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.errorProperties = provider
-	}
-}
-
-// WithDataConverter configures application payload serialization.
-func WithDataConverter(converter api.DataConverter) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.converter = api.NormalizeDataConverter(converter)
-	}
-}
-
-// WithOrchestratorNotFoundStrategy configures missing-orchestrator handling.
-func WithOrchestratorNotFoundStrategy(strategy OrchestratorNotFoundStrategy) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.orchestratorNotFound = strategy
-	}
-}
-
-// WithOrchestrationOptions configures deterministic orchestration engine
-// policies. It panics when a duration or event limit is negative.
-func WithOrchestrationOptions(options OrchestrationOptions) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.orchestrationOptions = normalizeOrchestrationOptions(options)
-	}
-}
-
-// WithMaximumTimerInterval configures the maximum duration of one physical
-// durable timer action. Zero restores [DefaultMaximumTimerInterval]. A negative
-// interval panics when the option is applied.
-func WithMaximumTimerInterval(interval time.Duration) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		options := executor.orchestrationOptions
-		options.MaximumTimerInterval = interval
-		executor.orchestrationOptions = normalizeOrchestrationOptions(options)
-	}
-}
-
-// WithLogger configures the slog logger exposed to orchestration and activity code.
-func WithLogger(logger *slog.Logger) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		if logger != nil {
-			executor.logger = logger
-		}
-	}
-}
-
-// WithMetricsHooks configures optional transport-neutral metric callbacks.
-func WithMetricsHooks(hooks MetricsHooks) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.metrics = hooks
-	}
-}
-
-// WithContextFields configures worker-local fields for activity and entity
-// contexts. Root-orchestration fields must use [api.WithContextFields], and
-// child fields must use [WithSubOrchestrationContextFields], so they are
-// persisted and remain stable across replay and worker deployments.
-func WithContextFields(fields api.ContextFields) TaskExecutorOption {
-	return func(executor *taskExecutor) {
-		executor.contextFields = make(api.ContextFields, len(fields))
-		maps.Copy(executor.contextFields, fields)
-	}
-}
-
-// NewTaskExecutor returns a [Executor] implementation that executes orchestrator and activity functions in-memory.
-func NewTaskExecutor(registry *TaskRegistry, opts ...TaskExecutorOption) Executor {
-	executor := &taskExecutor{
-		Registry:             registry,
-		orchestrationOptions: normalizeOrchestrationOptions(OrchestrationOptions{}),
-		logger:               slog.Default(),
-		converter:            api.DefaultDataConverter(),
-	}
-	for _, configure := range opts {
-		configure(executor)
-	}
-	return executor
-}
-
-// ExecuteActivity implements Executor and executes an activity function in the current goroutine.
-func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, e *protos.HistoryEvent) (response *protos.HistoryEvent, err error) {
+// ExecuteActivity implements backend.Executor and executes an activity function in the current goroutine.
+func (te *taskExecutor) ExecuteActivity(ctx context.Context, id api.InstanceID, e *protos.HistoryEvent, opts backend.ExecuteOptions) (response *protos.HistoryEvent, err error) {
 	ts := e.GetTaskScheduled()
 	if ts == nil {
 		// No clean way to deal with this other than to abandon it
 		return nil, fmt.Errorf("unexpected event type for ExecuteActivity: %v", e.EventType)
 	}
-	versionErr := te.activityVersionError(ts.GetName(), ts.GetVersion().GetValue())
-	if versionErr != nil && te.versioning.FailureStrategy == VersionFailureReject {
-		return nil, versionErr
-	}
-	ctx = api.ContextWithFields(ctx, te.contextFields)
-	ctx = helpers.ContextWithTraceContext(ctx, ts.GetParentTraceContext())
-	// The activity span covers only work this executor reports a result for.
-	ctx = dttrace.StartActivitySpan(ctx)
-	if versionErr != nil {
-		return helpers.NewTaskFailedEvent(e.EventId, versionFailureDetails(versionErr)), nil
-	}
-	ctx = api.ContextWithFields(ctx, api.ContextFields(tagcodec.DecodeContextFields(ts.GetTags())))
-	orchestrationInfo, _ := api.OrchestrationContextInfoFromContext(ctx)
-	if orchestrationInfo.InstanceID == "" {
-		orchestrationInfo.InstanceID = id
-	}
-	ctx = api.WithOrchestrationContextInfo(ctx, orchestrationInfo)
-	ctx = api.WithActivityContextInfo(ctx, api.ActivityContextInfo{
-		InstanceID: id,
-		Name:       ts.Name,
-		Version:    ts.GetVersion().GetValue(),
-		TaskID:     e.EventId,
-	})
-	ctx = withActivityLogger(ctx, te.logger)
-	invoker, ok := te.Registry.getActivity(ts.Name, ts.GetVersion().GetValue())
+	invoker, ok := te.Registry.getActivity(ts.Name)
 	if !ok {
-		notFound := newTaskNotRegisteredError(
-			activityTaskNotFoundErrorType,
-			ts.Name,
-			ts.GetVersion().GetValue(),
-		)
-		return helpers.NewTaskFailedEvent(e.EventId, failure.FromError(notFound, nil)), nil
+		// try the wildcard match
+		invoker, ok = te.Registry.getActivity("*")
+		if !ok {
+			return &protos.HistoryEvent{
+				EventId:   -1,
+				Timestamp: timestamppb.Now(),
+				EventType: &protos.HistoryEvent_TaskFailed{
+					TaskFailed: &protos.TaskFailedEvent{
+						TaskScheduledId: e.EventId,
+						TaskExecutionId: ts.GetTaskExecutionId(),
+						FailureDetails: &protos.TaskFailureDetails{
+							ErrorType:    "TaskActivityNotRegistered",
+							ErrorMessage: fmt.Sprintf("no task activity named '%s' was registered", ts.Name),
+						},
+					},
+				},
+			}, nil
+		}
 	}
-	activityCtx := newTaskActivityContext(ctx, e.EventId, ts, te.converter)
+	ph, err := api.PropagatedHistoryFromProto(opts.PropagatedHistory)
+	if err != nil {
+		return &protos.HistoryEvent{
+			EventId:   -1,
+			Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_TaskFailed{
+				TaskFailed: &protos.TaskFailedEvent{
+					TaskScheduledId: e.EventId,
+					TaskExecutionId: ts.GetTaskExecutionId(),
+					FailureDetails: &protos.TaskFailureDetails{
+						ErrorType:    "InvalidPropagatedHistory",
+						ErrorMessage: err.Error(),
+					},
+				},
+			},
+		}, nil
+	}
+	activityCtx := newTaskActivityContext(ctx, e.EventId, ts, ph)
 
 	// Recovery must not re-enter application failure providers or panic causes.
 	defer func() {
 		panicVal := recover()
 		if panicVal != nil {
-			details := failure.ToProto(&api.FailureDetails{
-				ErrorType:    api.ErrorTypeActivityPanic,
-				ErrorMessage: fmt.Sprintf("panic: %v", panicVal),
-				StackTrace:   string(debug.Stack()),
-			})
-			response = helpers.NewTaskFailedEvent(e.EventId, details)
-			err = nil
+			response = &protos.HistoryEvent{
+				EventId:   -1,
+				Timestamp: timestamppb.Now(),
+				EventType: &protos.HistoryEvent_TaskFailed{
+					TaskFailed: &protos.TaskFailedEvent{
+						TaskScheduledId: e.EventId,
+						FailureDetails: &protos.TaskFailureDetails{
+							ErrorType:    "TaskActivityPanic",
+							ErrorMessage: fmt.Sprintf("panic: %v", panicVal),
+						},
+					},
+				},
+			}
 		}
 	}()
 
 	result, err := invoker(activityCtx)
 	if err != nil {
-		return helpers.NewTaskFailedEvent(e.EventId, failure.FromError(err, te.errorProperties)), nil
+		return &protos.HistoryEvent{
+			EventId:   -1,
+			Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_TaskFailed{
+				TaskFailed: &protos.TaskFailedEvent{
+					TaskScheduledId: e.EventId,
+					TaskExecutionId: ts.GetTaskExecutionId(),
+					FailureDetails: &protos.TaskFailureDetails{
+						ErrorType:    fmt.Sprintf("%T", err),
+						ErrorMessage: fmt.Sprintf("%+v", err),
+					},
+				},
+			},
+		}, nil
 	}
 
 	bytes, err := marshalData(te.converter, result)
 	if err != nil {
-		return helpers.NewTaskFailedEvent(e.EventId, failure.FromError(err, te.errorProperties)), nil
+		return &protos.HistoryEvent{
+			EventId:   -1,
+			Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_TaskFailed{
+				TaskFailed: &protos.TaskFailedEvent{
+					TaskScheduledId: e.EventId,
+					TaskExecutionId: ts.GetTaskExecutionId(),
+					FailureDetails: &protos.TaskFailureDetails{
+						ErrorType:    fmt.Sprintf("%T", err),
+						ErrorMessage: fmt.Sprintf("%+v", err),
+					},
+				},
+			},
+		}, nil
 	}
 	var rawResult *wrapperspb.StringValue
 	if len(bytes) > 0 {
 		rawResult = wrapperspb.String(string(bytes))
 	}
-	return helpers.NewTaskCompletedEvent(e.EventId, rawResult), nil
-}
-
-// PrecheckOrchestrator returns the error ExecuteOrchestrator would return to
-// reject the work item for its version or registration, or nil. The checks read
-// only the orchestration's name and version, so the worker runs them before it
-// reads large payloads: a work item meant for another worker version is
-// rejected rather than failed for a payload this worker can't read.
-func (te *taskExecutor) PrecheckOrchestrator(
-	oldEvents, newEvents []*protos.HistoryEvent,
-	entityParameters *protos.OrchestratorEntityParameters,
-) error {
-	if _, err := validateEntityParameters(entityParameters); err != nil {
-		return err
-	}
-	if isRewindRequest(oldEvents, newEvents) {
-		return nil
-	}
-	started := startedEvent(oldEvents, newEvents)
-	_, rejectErr := te.orchestratorRejection(started.GetName(), started.GetVersion().GetValue())
-	return rejectErr
-}
-
-// PrecheckActivity returns the error ExecuteActivity would return to reject the
-// work item for its version, or nil. See PrecheckOrchestrator.
-func (te *taskExecutor) PrecheckActivity(name, version string) error {
-	if err := te.activityVersionError(name, version); err != nil && te.versioning.FailureStrategy == VersionFailureReject {
-		return err
-	}
-	return nil
-}
-
-// orchestratorRejection returns a version error to fail the orchestration with,
-// or an error that rejects the work item.
-func (te *taskExecutor) orchestratorRejection(name, version string) (versionErr, rejectErr error) {
-	if err := te.versioning.check(version); err != nil && !allowsUnversionedTask(te.unversionedOrchestrators, name, version) {
-		if te.versioning.FailureStrategy == VersionFailureReject {
-			return nil, err
-		}
-		return err, nil
-	}
-	if te.orchestratorNotFound == OrchestratorNotFoundReject && name != "" && !te.Registry.hasOrchestrator(name, version) {
-		return nil, newTaskNotRegisteredError(orchestratorTaskNotFoundErrorType, name, version)
-	}
-	return nil, nil
-}
-
-func (te *taskExecutor) activityVersionError(name, version string) error {
-	err := te.versioning.check(version)
-	if err != nil && allowsUnversionedTask(te.unversionedActivities, name, version) {
-		return nil
-	}
-	return err
-}
-
-// ExecuteOrchestrator implements Executor and executes an orchestrator function in the current goroutine.
-func (te *taskExecutor) ExecuteOrchestrator(
-	ctx context.Context,
-	id api.InstanceID,
-	oldEvents []*protos.HistoryEvent,
-	newEvents []*protos.HistoryEvent,
-	entityParameters *protos.OrchestratorEntityParameters,
-) (*ExecutionResults, error) {
-	entitiesSupported, err := validateEntityParameters(entityParameters)
-	if err != nil {
-		return nil, err
-	}
-	if isRewindRequest(oldEvents, newEvents) {
-		return buildRewindResult(id, oldEvents, newEvents)
-	}
-	started := startedEvent(oldEvents, newEvents)
-	name := started.GetName()
-	version := started.GetVersion().GetValue()
-	versionErr, rejectErr := te.orchestratorRejection(name, version)
-	if rejectErr != nil {
-		return nil, rejectErr
-	}
-	if versionErr != nil {
-		return &ExecutionResults{
-			Response: &protos.OrchestratorResponse{
-				InstanceId: string(id),
-				Actions: []*protos.OrchestratorAction{
-					helpers.NewCompleteOrchestrationAction(
-						0,
-						protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
-						nil,
-						nil,
-						versionFailureDetails(versionErr),
-					),
-				},
+	return &protos.HistoryEvent{
+		EventId:   -1,
+		Timestamp: timestamppb.New(time.Now()),
+		EventType: &protos.HistoryEvent_TaskCompleted{
+			TaskCompleted: &protos.TaskCompletedEvent{
+				TaskScheduledId: e.EventId,
+				TaskExecutionId: ts.GetTaskExecutionId(),
+				Result:          rawResult,
 			},
-		}, nil
-	}
-	orchestrationCtx := newOrchestrationContext(
-		te.Registry,
-		id,
-		oldEvents,
-		newEvents,
-		te.orchestrationOptions,
-		te.logger,
-		te.metrics,
-		te.errorProperties,
-		te.versioning.defaultVersion(),
-		te.converter,
-		entitiesSupported,
-	)
-	orchestrationCtx.trace = dttrace.OrchestrationFromContext(ctx)
-	actions := orchestrationCtx.start()
-	te.reportHistoryMetric(orchestrationCtx)
-
-	results := &ExecutionResults{
-		Response: &protos.OrchestratorResponse{
-			InstanceId:   string(id),
-			Actions:      actions,
-			CustomStatus: wrapperspb.String(orchestrationCtx.customStatus),
 		},
+	}, nil
+}
+
+// ExecuteWorkflow implements backend.Executor and executes a workflow function in the current goroutine.
+func (te *taskExecutor) ExecuteWorkflow(ctx context.Context, id api.InstanceID, oldEvents []*protos.HistoryEvent, newEvents []*protos.HistoryEvent, opts backend.ExecuteOptions) (*protos.WorkflowResponse, error) {
+	workflowCtx := NewWorkflowContext(te.Registry, id, oldEvents, newEvents)
+	workflowCtx.SetLogger(te.logger)
+
+	if opts.PropagatedHistory != nil {
+		ph, err := api.PropagatedHistoryFromProto(opts.PropagatedHistory)
+		if err != nil {
+			return nil, fmt.Errorf("invalid propagated history: %w", err)
+		}
+		workflowCtx.SetPropagatedHistory(ph)
 	}
-	if orchestrationCtx.maxEventsPerTurnExceeded && !orchestrationCtx.hasCompletionAction() {
-		results.Response.NumEventsProcessed = wrapperspb.Int32(int32(orchestrationCtx.processedEventsThisTurn))
+
+	actions := workflowCtx.start()
+
+	response := &protos.WorkflowResponse{
+		InstanceId:   string(id),
+		Actions:      actions,
+		CustomStatus: wrapperspb.String(workflowCtx.customStatus),
 	}
-	return results, nil
+
+	if len(workflowCtx.encounteredPatches) > 0 {
+		if response.Version == nil {
+			response.Version = new(protos.WorkflowVersion)
+		}
+		response.Version.Patches = workflowCtx.encounteredPatches
+	}
+	if workflowCtx.VersionName != nil {
+		if response.Version == nil {
+			response.Version = new(protos.WorkflowVersion)
+		}
+		response.Version.Name = workflowCtx.VersionName
+	}
+
+	return response, nil
 }
 
 func validateEntityParameters(parameters *protos.OrchestratorEntityParameters) (bool, error) {
@@ -636,20 +465,28 @@ func (te taskExecutor) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func unmarshalData(converter api.DataConverter, data []byte, v any) error {
-	if v == nil || len(data) == 0 {
+// protoMarshaler uses default protojson options so JSON output uses camelCase
+// field names (the protojson default).
+var protoMarshaler = protojson.MarshalOptions{}
+
+func unmarshalData(data []byte, v any) error {
+	if v == nil {
+		return nil
+	} else if len(data) == 0 {
 		return nil
 	}
-	return api.NormalizeDataConverter(converter).Deserialize(string(data), v)
+	if msg, ok := v.(proto.Message); ok {
+		return protojson.Unmarshal(data, msg)
+	}
+	return json.Unmarshal(data, v)
 }
 
 func marshalData(converter api.DataConverter, v any) ([]byte, error) {
 	if v == nil {
 		return nil, nil
 	}
-	payload, err := api.SerializeData(converter, v)
-	if err != nil {
-		return nil, err
+	if msg, ok := v.(proto.Message); ok {
+		return protoMarshaler.Marshal(msg)
 	}
-	return []byte(payload), nil
+	return json.Marshal(v)
 }

@@ -5,24 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
-	"strings"
 	"time"
 
-	"github.com/microsoft/durabletask-go/internal/helpers"
-	"github.com/microsoft/durabletask-go/internal/protos"
-	"github.com/microsoft/durabletask-go/internal/tagcodec"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-)
 
-var (
-	ErrInstanceNotFound  = errors.New("no such instance exists")
-	ErrNotCompleted      = errors.New("orchestration has not yet completed")
-	ErrDuplicateInstance = errors.New("orchestration instance already exists")
-	ErrInvalidState      = errors.New("orchestration is not in a valid state for this operation")
-
-	EmptyInstanceID = InstanceID("")
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/kit/ptr"
 )
 
 type OrchestrationStatus = protos.OrchestrationStatus
@@ -36,112 +27,57 @@ const (
 	RUNTIME_STATUS_TERMINATED       OrchestrationStatus = protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED
 	RUNTIME_STATUS_PENDING          OrchestrationStatus = protos.OrchestrationStatus_ORCHESTRATION_STATUS_PENDING
 	RUNTIME_STATUS_SUSPENDED        OrchestrationStatus = protos.OrchestrationStatus_ORCHESTRATION_STATUS_SUSPENDED
+	RUNTIME_STATUS_STALLED          OrchestrationStatus = protos.OrchestrationStatus_ORCHESTRATION_STATUS_STALLED
 )
 
-// OrchestrationIDReusePolicy controls deduplication when an orchestration with
-// the requested instance ID already exists.
-//
-// A nil DedupeStatuses slice uses the service default. An empty, non-nil slice
-// allows every configurable status to be replaced. Otherwise, an existing
-// instance whose status appears in DedupeStatuses causes scheduling to fail.
-// ContinuedAsNew is not configurable because it is an execution transition
-// rather than a stable instance status.
-type OrchestrationIDReusePolicy struct {
-	DedupeStatuses []OrchestrationStatus
-}
-
-// InstanceID is a unique identifier for an orchestration instance.
+// InstanceID is a unique identifier for a workflow instance.
 type InstanceID string
 
-type OrchestrationMetadata struct {
-	InstanceID             InstanceID
-	Name                   string
-	Version                string
-	ExecutionID            string
-	ParentInstanceID       InstanceID
-	RuntimeStatus          protos.OrchestrationStatus
-	ScheduledStartAt       time.Time
-	CreatedAt              time.Time
-	LastUpdatedAt          time.Time
-	CompletedAt            time.Time
-	SerializedInput        string
-	SerializedOutput       string
-	SerializedCustomStatus string
-	FailureDetails         *FailureDetails
-	Tags                   map[string]string
-	Converter              DataConverter `json:"-"`
+func (i InstanceID) String() string {
+	return string(i)
 }
 
-// NewOrchestrationOptions configures options for starting a new orchestration.
-type NewOrchestrationOptions func(*protos.CreateInstanceRequest, DataConverter) error
+// NewWorkflowOptions configures options for starting a new workflow.
+type NewWorkflowOptions func(*protos.CreateInstanceRequest) error
 
-// FetchOrchestrationMetadataOptions configures orchestration metadata retrieval.
-type FetchOrchestrationMetadataOptions func(*protos.GetInstanceRequest)
+// GetWorkflowMetadataOptions is a set of options for fetching workflow metadata.
+type FetchWorkflowMetadataOptions func(*protos.GetInstanceRequest)
 
-// RaiseEventOptions is a set of options for raising an orchestration event.
-type RaiseEventOptions func(*protos.RaiseEventRequest, DataConverter) error
+// RaiseEventOptions is a set of options for raising a workflow event.
+type RaiseEventOptions func(*protos.RaiseEventRequest) error
 
-// TerminateOptions is a set of options for terminating an orchestration.
-type TerminateOptions func(*protos.TerminateRequest, DataConverter) error
+// TerminateOptions is a set of options for terminating a workflow.
+type TerminateOptions func(*protos.TerminateRequest) error
 
-// PurgeOptions is a set of options for purging an orchestration.
+// PurgeOptions is a set of options for purging a workflow.
 type PurgeOptions func(*protos.PurgeInstancesRequest) error
 
-// WithInstanceID configures an explicit orchestration instance ID. If not specified,
-// a random UUID value will be used for the orchestration instance ID.
-func WithInstanceID(id InstanceID) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		if err := helpers.ValidateOrchestrationInstanceID(string(id)); err != nil {
-			return err
-		}
+// SuspendOptions is a set of options for suspending a workflow.
+type SuspendOptions func(*protos.SuspendRequest) error
+
+// ResumeOptions is a set of options for resuming a workflow.
+type ResumeOptions func(*protos.ResumeRequest) error
+
+type RerunOptions func(*protos.RerunWorkflowFromEventRequest) error
+
+type ListInstanceIDsOptions func(*protos.ListInstanceIDsRequest) error
+
+type GetInstanceHistoryOptions func(*protos.GetInstanceHistoryRequest) error
+
+// WithInstanceID configures an explicit workflow instance ID. If not specified,
+// a random UUID value will be used for the workflow instance ID.
+func WithInstanceID(id InstanceID) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
 		req.InstanceId = string(id)
 		return nil
 	}
 }
 
-// WithOrchestrationIDReusePolicy configures orchestration instance-ID reuse.
-func WithOrchestrationIDReusePolicy(policy *OrchestrationIDReusePolicy) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		if policy == nil || policy.DedupeStatuses == nil {
-			req.OrchestrationIdReusePolicy = nil
-			return nil
-		}
-		for _, status := range policy.DedupeStatuses {
-			if !isReusableOrchestrationStatus(status) {
-				return invalidArgument(fmt.Sprintf("invalid orchestration dedupe status: %s", status))
-			}
-		}
-		replaceable := make([]protos.OrchestrationStatus, 0, len(reusableOrchestrationStatuses))
-		for _, status := range reusableOrchestrationStatuses {
-			if !slices.Contains(policy.DedupeStatuses, status) {
-				replaceable = append(replaceable, status)
-			}
-		}
-		req.OrchestrationIdReusePolicy = &protos.OrchestrationIdReusePolicy{
-			ReplaceableStatus: replaceable,
-		}
-		return nil
-	}
-}
-
-var reusableOrchestrationStatuses = [...]OrchestrationStatus{
-	RUNTIME_STATUS_RUNNING,
-	RUNTIME_STATUS_COMPLETED,
-	RUNTIME_STATUS_FAILED,
-	RUNTIME_STATUS_CANCELED,
-	RUNTIME_STATUS_TERMINATED,
-	RUNTIME_STATUS_PENDING,
-	RUNTIME_STATUS_SUSPENDED,
-}
-
-func isReusableOrchestrationStatus(status OrchestrationStatus) bool {
-	return slices.Contains(reusableOrchestrationStatuses[:], status)
-}
-
-// WithInput configures an input for the orchestration. The specified input must be serializable.
-func WithInput(input any) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, converter DataConverter) error {
-		payload, err := SerializeData(converter, input)
+// WithInput configures an input for the workflow. The specified input must be serializable.
+// Proto message types are serialized with protojson; all other types use encoding/json.
+func WithInput(input any) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		bytes, err := marshalData(input)
 		if err != nil {
 			return err
 		}
@@ -150,70 +86,130 @@ func WithInput(input any) NewOrchestrationOptions {
 	}
 }
 
-// WithRawInput configures an input for the orchestration. The specified input must be a string.
-func WithRawInput(rawInput string) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		req.Input = wrapperspb.String(rawInput)
+// WithRawInput configures an input for the workflow. The specified input must be a string.
+func WithRawInput(rawInput *wrapperspb.StringValue) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Input = rawInput
 		return nil
 	}
 }
 
-// WithStartTime configures a start time at which the orchestration should start running.
+// WithPriority sets the caller's priority level.
+func WithPriority(level protos.PriorityLevel) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		p, err := NewPriority(level)
+		if err != nil {
+			return err
+		}
+		req.Priority = p
+		return nil
+	}
+}
+
+// NewPriority builds a Priority from a level, nil for an unspecified level, and
+// rejects a level the enum does not have.
+func NewPriority(level protos.PriorityLevel) (*protos.Priority, error) {
+	if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+		return nil, nil
+	}
+	p := &protos.Priority{PriorityLevel: level.Enum()}
+	if err := ValidatePriority(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ResolvePriority is the call's priority, else the parent's. A level the enum
+// does not have counts as unset, on either.
+func ResolvePriority(call, parent *protos.Priority) *protos.Priority {
+	for _, p := range []*protos.Priority{call, parent} {
+		if p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && ValidatePriority(p) == nil {
+			return proto.CloneOf(p)
+		}
+	}
+	return nil
+}
+
+// ValidatePriority rejects a level the enum does not have.
+func ValidatePriority(p *protos.Priority) error {
+	if p == nil {
+		return nil
+	}
+	if _, ok := protos.PriorityLevel_name[int32(p.GetPriorityLevel())]; !ok {
+		return fmt.Errorf("unknown priority level %d", p.GetPriorityLevel())
+	}
+	return nil
+}
+
+// WithStartTime configures a start time at which the workflow should start running.
 // Note that the actual start time could be later than the specified start time if the
 // task hub is under load or if the app is not running at the specified start time.
-func WithStartTime(startTime time.Time) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
+func WithStartTime(startTime time.Time) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
 		req.ScheduledStartTimestamp = timestamppb.New(startTime)
 		return nil
 	}
 }
 
-// WithVersion configures the orchestration version.
-func WithVersion(version string) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		req.Version = wrapperspb.String(version)
+// OrderingFailurePolicy is what a workflow does when the workflow before it
+// under its ordering key ran and did not complete successfully.
+type OrderingFailurePolicy = protos.OrderingFailurePolicy
+
+const (
+	// OrderingFailurePolicyContinue runs the workflow anyway. The default.
+	OrderingFailurePolicyContinue = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_CONTINUE
+	// OrderingFailurePolicyBlock keeps the workflow pending, holding up the
+	// key, until the failed workflow is started again under its instance ID
+	// and completes, or is purged.
+	OrderingFailurePolicyBlock = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_BLOCK
+	// OrderingFailurePolicyCancel completes the workflow as terminated
+	// without running it.
+	OrderingFailurePolicyCancel = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_CANCEL
+)
+
+// Ordering queues a workflow behind every other workflow of the same app
+// started with the same key: it stays pending and runs only once each
+// workflow accepted before it under the key has finished. The Dapr backend
+// enforces it.
+type Ordering struct {
+	// Key names the queue.
+	Key string
+	// OnPredecessorFailure is what the workflow does when the workflow
+	// before it under the key did not complete successfully.
+	OnPredecessorFailure OrderingFailurePolicy
+}
+
+// WithOrdering queues the workflow under o.
+func WithOrdering(o Ordering) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Ordering = &protos.WorkflowOrdering{Key: o.Key, OnPredecessorFailure: ptr.Of(o.OnPredecessorFailure)}
 		return nil
 	}
 }
 
-// WithContextFields configures immutable fields propagated into orchestration
-// and activity contexts. The fields are persisted with orchestration history.
-func WithContextFields(fields ContextFields) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		for key := range fields {
-			if strings.HasPrefix(key, ReservedContextFieldPrefix) {
-				return invalidArgument(fmt.Sprintf("context field %q uses reserved prefix %q", key, ReservedContextFieldPrefix))
-			}
-			if strings.HasPrefix(key, tagcodec.UserTagPrefix) {
-				return invalidArgument(fmt.Sprintf("context field %q uses reserved prefix %q", key, tagcodec.UserTagPrefix))
-			}
-		}
-		req.Tags = tagcodec.Merge(req.Tags, tagcodec.EncodeContextFields(fields))
+// WithEnforceUniqueInstanceID configures scheduling to fail if an instance
+// with the same ID already exists, whether active or completed. The gRPC
+// client surfaces the failure as a gRPC ALREADY_EXISTS status, while the
+// in-process client returns an error wrapping api.ErrDuplicateInstance.
+// Without it, an existing completed instance is restarted.
+func WithEnforceUniqueInstanceID() NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.EnforceUniqueInstanceId = true
 		return nil
 	}
 }
 
-// WithTags configures orchestration tags that are persisted and returned by metadata queries.
-func WithTags(tags map[string]string) NewOrchestrationOptions {
-	return func(req *protos.CreateInstanceRequest, _ DataConverter) error {
-		for key := range tags {
-			if key == "" {
-				return invalidArgument("tag key cannot be empty")
-			}
-			if strings.HasPrefix(key, ReservedContextFieldPrefix) {
-				return invalidArgument(fmt.Sprintf("tag %q uses reserved prefix %q", key, ReservedContextFieldPrefix))
-			}
-			if strings.HasPrefix(key, tagcodec.UserTagPrefix) {
-				return invalidArgument(fmt.Sprintf("tag %q uses reserved prefix %q", key, tagcodec.UserTagPrefix))
-			}
-		}
-		req.Tags = tagcodec.Merge(req.Tags, tagcodec.EncodeUserTags(tags))
+// WithTags sets tags on the workflow instance. They are recorded on its
+// ExecutionStarted event and carried across ContinueAsNew.
+func WithTags(tags map[string]string) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Tags = maps.Clone(tags)
 		return nil
 	}
 }
 
-// WithFetchPayloads configures whether to load orchestration inputs, outputs, and custom status values, which could be large.
-func WithFetchPayloads(fetchPayloads bool) FetchOrchestrationMetadataOptions {
+// WithFetchPayloads configures whether to load workflow inputs, outputs, and custom status values, which could be large.
+func WithFetchPayloads(fetchPayloads bool) FetchWorkflowMetadataOptions {
 	return func(req *protos.GetInstanceRequest) {
 		req.GetInputsAndOutputs = fetchPayloads
 	}
@@ -221,8 +217,8 @@ func WithFetchPayloads(fetchPayloads bool) FetchOrchestrationMetadataOptions {
 
 // WithEventPayload configures an event payload. The specified payload must be serializable.
 func WithEventPayload(data any) RaiseEventOptions {
-	return func(req *protos.RaiseEventRequest, converter DataConverter) error {
-		payload, err := SerializeData(converter, data)
+	return func(req *protos.RaiseEventRequest) error {
+		bytes, err := marshalData(data)
 		if err != nil {
 			return err
 		}
@@ -232,17 +228,17 @@ func WithEventPayload(data any) RaiseEventOptions {
 }
 
 // WithRawEventData configures an event payload that is a raw, unprocessed string (e.g. JSON data).
-func WithRawEventData(data string) RaiseEventOptions {
-	return func(req *protos.RaiseEventRequest, _ DataConverter) error {
-		req.Input = wrapperspb.String(data)
+func WithRawEventData(data *wrapperspb.StringValue) RaiseEventOptions {
+	return func(req *protos.RaiseEventRequest) error {
+		req.Input = data
 		return nil
 	}
 }
 
-// WithOutput configures an output for the terminated orchestration. The specified output must be serializable.
+// WithOutput configures an output for the terminated workflow. The specified output must be serializable.
 func WithOutput(data any) TerminateOptions {
-	return func(req *protos.TerminateRequest, converter DataConverter) error {
-		payload, err := SerializeData(converter, data)
+	return func(req *protos.TerminateRequest) error {
+		bytes, err := marshalData(data)
 		if err != nil {
 			return err
 		}
@@ -251,15 +247,15 @@ func WithOutput(data any) TerminateOptions {
 	}
 }
 
-// WithRawOutput configures a raw, unprocessed output (i.e. pre-serialized) for the terminated orchestration.
-func WithRawOutput(data string) TerminateOptions {
-	return func(req *protos.TerminateRequest, _ DataConverter) error {
-		req.Output = wrapperspb.String(data)
+// WithRawOutput configures a raw, unprocessed output (i.e. pre-serialized) for the terminated workflow.
+func WithRawOutput(data *wrapperspb.StringValue) TerminateOptions {
+	return func(req *protos.TerminateRequest) error {
+		req.Output = data
 		return nil
 	}
 }
 
-// WithRecursiveTerminate configures whether to terminate all sub-orchestrations created by the target orchestration.
+// WithRecursiveTerminate configures whether to terminate all child workflows created by the target workflow.
 func WithRecursiveTerminate(recursive bool) TerminateOptions {
 	return func(req *protos.TerminateRequest, _ DataConverter) error {
 		req.Recursive = recursive
@@ -267,22 +263,7 @@ func WithRecursiveTerminate(recursive bool) TerminateOptions {
 	}
 }
 
-// ReadInput deserializes the orchestration input with the metadata converter.
-func (m *OrchestrationMetadata) ReadInput(target any) error {
-	return deserializePayload(m.Converter, m.SerializedInput, target)
-}
-
-// ReadOutput deserializes the orchestration output with the metadata converter.
-func (m *OrchestrationMetadata) ReadOutput(target any) error {
-	return deserializePayload(m.Converter, m.SerializedOutput, target)
-}
-
-// ReadCustomStatus deserializes custom status with the metadata converter.
-func (m *OrchestrationMetadata) ReadCustomStatus(target any) error {
-	return deserializePayload(m.Converter, m.SerializedCustomStatus, target)
-}
-
-// WithRecursivePurge configures whether to purge all sub-orchestrations created by the target orchestration.
+// WithRecursivePurge configures whether to purge all child workflows created by the target workflow.
 func WithRecursivePurge(recursive bool) PurgeOptions {
 	return func(req *protos.PurgeInstancesRequest) error {
 		req.Recursive = recursive
@@ -290,28 +271,18 @@ func WithRecursivePurge(recursive bool) PurgeOptions {
 	}
 }
 
-func NewOrchestrationMetadata(
-	iid InstanceID,
-	name string,
-	status protos.OrchestrationStatus,
-	createdAt time.Time,
-	lastUpdatedAt time.Time,
-	serializedInput string,
-	serializedOutput string,
-	serializedCustomStatus string,
-	failureDetails *FailureDetails,
-) *OrchestrationMetadata {
-	return &OrchestrationMetadata{
-		InstanceID:             iid,
-		Name:                   name,
-		RuntimeStatus:          status,
-		CreatedAt:              createdAt,
-		LastUpdatedAt:          lastUpdatedAt,
-		SerializedInput:        serializedInput,
-		SerializedOutput:       serializedOutput,
-		SerializedCustomStatus: serializedCustomStatus,
-		FailureDetails:         failureDetails,
+// WithForcePurge configures whether to purge a workflow, regardless of its
+// state or if it is processable/being processed. Highly discouraged to use
+// unless you know what you are doing.
+func WithForcePurge(force bool) PurgeOptions {
+	return func(req *protos.PurgeInstancesRequest) error {
+		req.Force = &force
+		return nil
 	}
+}
+
+func WorkflowMetadataIsRunning(o *protos.WorkflowMetadata) bool {
+	return !WorkflowMetadataIsComplete(o)
 }
 
 type orchestrationMetadataJSON struct {
@@ -332,85 +303,168 @@ type orchestrationMetadataJSON struct {
 	Tags                   map[string]string `json:"tags,omitempty"`
 }
 
-func (m *OrchestrationMetadata) MarshalJSON() ([]byte, error) {
-	status := helpers.ToRuntimeStatusString(m.RuntimeStatus)
-	payload := orchestrationMetadataJSON{
-		InstanceID:             &m.InstanceID,
-		Name:                   &m.Name,
-		Status:                 &status,
-		CreatedAt:              &m.CreatedAt,
-		LastUpdatedAt:          &m.LastUpdatedAt,
-		Version:                m.Version,
-		ExecutionID:            m.ExecutionID,
-		ParentInstanceID:       m.ParentInstanceID,
-		SerializedInput:        m.SerializedInput,
-		SerializedOutput:       m.SerializedOutput,
-		SerializedCustomStatus: m.SerializedCustomStatus,
-		FailureDetails:         m.FailureDetails,
-		Tags:                   maps.Clone(m.Tags),
-	}
-	if !m.ScheduledStartAt.IsZero() {
-		payload.ScheduledStartAt = &m.ScheduledStartAt
-	}
-	if !m.CompletedAt.IsZero() {
-		payload.CompletedAt = &m.CompletedAt
-	}
-	return json.Marshal(payload)
+func WorkflowMetadataIsComplete(o *protos.WorkflowMetadata) bool {
+	return o.GetRuntimeStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED ||
+		o.GetRuntimeStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED ||
+		o.GetRuntimeStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED ||
+		o.GetRuntimeStatus() == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CANCELED
 }
 
-func (m *OrchestrationMetadata) UnmarshalJSON(data []byte) error {
-	var payload orchestrationMetadataJSON
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal orchestration metadata json: %w", err)
+func WithRerunInput(input any) RerunOptions {
+	return func(req *protos.RerunWorkflowFromEventRequest) error {
+		req.OverwriteInput = true
+
+		if input == nil {
+			return nil
+		}
+
+		bytes, err := marshalData(input)
+		if err != nil {
+			return err
+		}
+
+		req.Input = wrapperspb.String(string(bytes))
+
+		return nil
 	}
-	if payload.InstanceID == nil {
-		return errors.New("missing 'id' field")
+}
+
+// protoMarshaler uses default protojson options so JSON output uses camelCase
+// field names (the protojson default).
+var protoMarshaler = protojson.MarshalOptions{}
+
+// marshalData serializes v to JSON. Proto message types use protojson for
+// correct handling of well-known types (e.g. google.protobuf.Struct);
+// all other types use encoding/json.
+func marshalData(v any) ([]byte, error) {
+	if v == nil {
+		return nil, nil
 	}
-	if payload.Name == nil {
-		return errors.New("missing 'name' field")
+	if msg, ok := v.(proto.Message); ok {
+		return protoMarshaler.Marshal(msg)
 	}
-	if payload.Status == nil {
-		return errors.New("missing 'status' field")
+	return json.Marshal(v)
+}
+
+func WithRerunNewInstanceID(id InstanceID) RerunOptions {
+	return func(req *protos.RerunWorkflowFromEventRequest) error {
+		req.NewInstanceID = ptr.Of(id.String())
+		return nil
 	}
-	if payload.CreatedAt == nil {
-		return errors.New("missing 'createdAt' field")
+}
+
+func WithListInstanceIDsPageSize(pageSize uint32) ListInstanceIDsOptions {
+	return func(req *protos.ListInstanceIDsRequest) error {
+		req.PageSize = &pageSize
+		return nil
 	}
-	if payload.LastUpdatedAt == nil {
-		return errors.New("missing 'lastUpdatedAt' field")
+}
+
+func WithListInstanceIDsContinuationToken(token string) ListInstanceIDsOptions {
+	return func(req *protos.ListInstanceIDsRequest) error {
+		req.ContinuationToken = &token
+		return nil
 	}
-	runtimeStatus, err := helpers.FromRuntimeStatusString(*payload.Status)
-	if err != nil {
-		return fmt.Errorf("invalid 'status' field: %w", err)
+}
+
+// WithListInstanceIDsInstanceIDPrefix lists only the instances whose ID starts
+// with prefix.
+func WithListInstanceIDsInstanceIDPrefix(prefix string) ListInstanceIDsOptions {
+	return func(req *protos.ListInstanceIDsRequest) error {
+		req.InstanceIdPrefix = &prefix
+		return nil
 	}
-	m.InstanceID = *payload.InstanceID
-	m.Name = *payload.Name
-	m.RuntimeStatus = runtimeStatus
-	m.CreatedAt = *payload.CreatedAt
-	m.LastUpdatedAt = *payload.LastUpdatedAt
-	m.Version = payload.Version
-	m.ExecutionID = payload.ExecutionID
-	m.ParentInstanceID = payload.ParentInstanceID
-	m.SerializedInput = payload.SerializedInput
-	m.SerializedOutput = payload.SerializedOutput
-	m.SerializedCustomStatus = payload.SerializedCustomStatus
-	m.FailureDetails = payload.FailureDetails
-	m.Tags = maps.Clone(payload.Tags)
-	if payload.ScheduledStartAt != nil {
-		m.ScheduledStartAt = *payload.ScheduledStartAt
+}
+
+// routerWithTargetAppID returns r (allocating if nil) with the target app ID set.
+func routerWithTargetAppID(r *protos.TaskRouter, appID string) *protos.TaskRouter {
+	if r == nil {
+		r = new(protos.TaskRouter)
 	}
-	if payload.CompletedAt != nil {
-		m.CompletedAt = *payload.CompletedAt
+	r.TargetAppID = ptr.Of(appID)
+	return r
+}
+
+// ValidateTaskRouter enforces the router invariant that cannot be checked
+// inside a single option because options are order-independent: a target app
+// namespace must be paired with a target app ID. Clients call this after
+// applying all options. A nil router is valid.
+func ValidateTaskRouter(r *protos.TaskRouter) error {
+	if r.GetTargetAppNamespace() != "" && r.GetTargetAppID() == "" {
+		return errors.New("a target app namespace requires a target app ID")
 	}
 	return nil
 }
 
-func (o *OrchestrationMetadata) IsRunning() bool {
-	return !o.IsComplete()
+// WithAppID targets the new workflow at the app with the given app ID rather
+// than the local app. The target app's access policy governs whether the
+// schedule is permitted.
+func WithAppID(appID string) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
 }
 
-func (o *OrchestrationMetadata) IsComplete() bool {
-	return o.RuntimeStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_COMPLETED ||
-		o.RuntimeStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED ||
-		o.RuntimeStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_TERMINATED ||
-		o.RuntimeStatus == protos.OrchestrationStatus_ORCHESTRATION_STATUS_CANCELED
+// WithFetchAppID targets the metadata fetch at the workflow instance owned by
+// the app with the given app ID rather than the local app.
+func WithFetchAppID(appID string) FetchWorkflowMetadataOptions {
+	return func(req *protos.GetInstanceRequest) {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+	}
+}
+
+// WithRaiseEventAppID targets the event at the workflow instance owned by the
+// app with the given app ID rather than the local app.
+func WithRaiseEventAppID(appID string) RaiseEventOptions {
+	return func(req *protos.RaiseEventRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
+}
+
+// WithTerminateAppID targets the termination at the workflow instance owned by
+// the app with the given app ID rather than the local app.
+func WithTerminateAppID(appID string) TerminateOptions {
+	return func(req *protos.TerminateRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
+}
+
+// WithSuspendAppID targets the suspension at the workflow instance owned by
+// the app with the given app ID rather than the local app.
+func WithSuspendAppID(appID string) SuspendOptions {
+	return func(req *protos.SuspendRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
+}
+
+// WithResumeAppID targets the resumption at the workflow instance owned by the
+// app with the given app ID rather than the local app.
+func WithResumeAppID(appID string) ResumeOptions {
+	return func(req *protos.ResumeRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
+}
+
+// WithPurgeAppID targets the purge at the workflow instance owned by the app
+// with the given app ID rather than the local app. The purge is delegated to
+// the target app, which honours the caller's recursive flag.
+func WithPurgeAppID(appID string) PurgeOptions {
+	return func(req *protos.PurgeInstancesRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
+}
+
+// WithRerunAppID targets the rerun at the workflow instance owned by the app
+// with the given app ID rather than the local app.
+func WithRerunAppID(appID string) RerunOptions {
+	return func(req *protos.RerunWorkflowFromEventRequest) error {
+		req.Router = routerWithTargetAppID(req.GetRouter(), appID)
+		return nil
+	}
 }

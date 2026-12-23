@@ -20,71 +20,18 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	oteltrace "go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/microsoft/durabletask-go/api"
-	durabletaskclient "github.com/microsoft/durabletask-go/client"
-	"github.com/microsoft/durabletask-go/durabletaskscheduler"
-	"github.com/microsoft/durabletask-go/samples/internal/dtssample"
-	"github.com/microsoft/durabletask-go/task"
-	"github.com/microsoft/durabletask-go/tracing"
+	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/sqlite"
+	"github.com/dapr/durabletask-go/task"
 )
 
-const callerSpanName = "schedule_distributed_trace_sample"
+var tracer = otel.Tracer("distributedtracing-example")
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("SAMPLE_OK distributedtracing")
-}
-
-func run() (err error) {
-	traceFile := os.Getenv("OTEL_CAPTURE_FILE")
-	if traceFile == "" {
-		return errors.New("OTEL_CAPTURE_FILE is required so the sample can verify collector receipt")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	tp, err := ConfigureOTLPTracing(ctx)
-	if err != nil {
-		return fmt.Errorf("create tracer: %w", err)
-	}
-	defer func() { err = errors.Join(err, shutdownTracer(tp)) }()
-	tracedTarget := httptest.NewServer(otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	}), "local_trace_target", otelhttp.WithSpanNameFormatter(func(string, *http.Request) string {
-		return "local_trace_target"
-	})))
-	defer tracedTarget.Close()
-
-	registry := task.NewTaskRegistry()
-	if err := registry.AddOrchestratorN("DistributedTraceSampleOrchestrator", DistributedTraceSampleOrchestrator); err != nil {
-		return fmt.Errorf("register orchestrator: %w", err)
-	}
-	if err := registry.AddActivityN("DoWorkActivity", DoWorkActivity); err != nil {
-		return fmt.Errorf("register activity: %w", err)
-	}
-	if err := registry.AddActivityN("CallHttpEndpointActivity", CallHttpEndpointActivity); err != nil {
-		return fmt.Errorf("register activity: %w", err)
-	}
-
-	options, err := dtssample.Options()
-	if err != nil {
-		return err
-	}
-	managementClient, err := durabletaskscheduler.NewClient(ctx, options, api.DefaultLogger(),
-		durabletaskclient.WithTracerProvider(tp))
-	if err != nil {
-		return fmt.Errorf("create client: %w", err)
-	}
-	defer func() { err = errors.Join(err, managementClient.Close()) }()
-	worker, err := durabletaskscheduler.NewWorker(options, registry, api.DefaultLogger(),
-		durabletaskclient.WithAutoWorkItemFilters(),
-		durabletaskclient.WithWorkerTracerProvider(tp))
+	// Tracing can be configured independently of the workflow code.
+	tp, err := ConfigureZipkinTracing()
 	if err != nil {
 		return fmt.Errorf("create worker: %w", err)
 	}
@@ -104,63 +51,71 @@ func run() (err error) {
 		}
 	}()
 
-	callerCtx, callerSpan := otel.Tracer("durabletask-sample").Start(
-		ctx,
-		callerSpanName,
-		oteltrace.WithSpanKind(oteltrace.SpanKindClient),
-	)
-	traceID := callerSpan.SpanContext().TraceID().String()
-	instanceID := dtssample.NewInstanceID("distributedtracing")
-	ownedIDs = append(ownedIDs, instanceID)
-	if _, err := managementClient.ScheduleNewOrchestration(callerCtx, "DistributedTraceSampleOrchestrator",
-		api.WithInstanceID(instanceID),
-		api.WithInput(tracedTarget.URL),
-		api.WithTags(map[string]string{"sample": "distributedtracing"})); err != nil {
-		callerSpan.End()
-		return fmt.Errorf("schedule orchestration: %w", err)
-	}
-	callerSpan.End()
+	// Create a new task registry and add the workflow and activities
+	r := task.NewTaskRegistry()
+	r.AddWorkflow(DistributedTraceSampleWorkflow)
+	r.AddActivity(DoWorkActivity)
+	r.AddActivity(CallHttpEndpointActivity)
 
-	metadata, err := managementClient.WaitForOrchestrationCompletion(ctx, instanceID, api.WithFetchPayloads(true))
+	// Init the client
+	ctx := context.Background()
+	client, worker, err := Init(ctx, r)
 	if err != nil {
 		return fmt.Errorf("wait for orchestration: %w", err)
 	}
 	if err := dtssample.RequireCompleted(metadata); err != nil {
 		return err
 	}
-	history, err := managementClient.GetOrchestrationHistory(ctx, instanceID, api.HistoryQuery{ExecutionID: metadata.ExecutionID})
+	defer worker.Shutdown(ctx)
+
+	// Start a new workflow
+	id, err := client.ScheduleNewWorkflow(ctx, DistributedTraceSampleWorkflow)
 	if err != nil {
-		return fmt.Errorf("read orchestration history: %w", err)
+		log.Fatalf("Failed to schedule new workflow: %v", err)
 	}
-	if err := requireHistoryTraceContext(history.Events, traceID); err != nil {
-		return err
+
+	// Wait for the workflow to complete
+	metadata, err := client.WaitForWorkflowCompletion(ctx, id)
+	if err != nil {
+		log.Fatalf("Failed to wait for workflow to complete: %v", err)
 	}
+
+	// Print the results
 	metadataEnc, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode result to JSON: %w", err)
 	}
-	log.Printf("Orchestration completed: %s", metadataEnc)
+	log.Printf("Workflow completed: %v", string(metadataEnc))
+}
 
-	cleanupErr := dtssample.Cleanup(managementClient, ownedIDs...)
-	workerErr := shutdownWorker()
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer flushCancel()
-	traceErr := tp.ForceFlush(flushCtx)
-	cleanupDone = true
-	receiptCtx, receiptCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer receiptCancel()
-	receiptErr := waitForCollectorReceipt(receiptCtx, traceFile, traceID, []expectedSpan{
-		{name: callerSpanName, kind: oteltrace.SpanKindClient},
-		{name: "create_orchestration:DistributedTraceSampleOrchestrator", kind: oteltrace.SpanKindProducer},
-		{name: "orchestration:DistributedTraceSampleOrchestrator", kind: oteltrace.SpanKindServer},
-		{name: "activity:DoWorkActivity", kind: oteltrace.SpanKindClient},
-		{name: "activity:DoWorkActivity", kind: oteltrace.SpanKindServer},
-		{name: "orchestration:DistributedTraceSampleOrchestrator:timer", kind: oteltrace.SpanKindInternal},
-		{name: "activity:CallHttpEndpointActivity", kind: oteltrace.SpanKindClient},
-		{name: "activity:CallHttpEndpointActivity", kind: oteltrace.SpanKindServer},
-		{name: "local_trace_target", kind: oteltrace.SpanKindServer},
+// Init creates and initializes an in-memory client and worker pair with default configuration.
+func Init(ctx context.Context, r *task.TaskRegistry) (backend.TaskHubClient, backend.TaskHubWorker, error) {
+	logger := backend.DefaultLogger()
+
+	// Create an executor
+	executor := task.NewTaskExecutor(r)
+
+	// Create a new backend
+	// Use the in-memory sqlite provider by specifying ""
+	be := sqlite.NewSqliteBackend(sqlite.NewSqliteOptions(""), logger)
+	workflowWorker := backend.NewWorkflowWorker(backend.WorkflowWorkerOptions{
+		Backend:  be,
+		Executor: executor,
+		Logger:   logger,
 	})
-	return errors.Join(cleanupErr, workerErr, traceErr, receiptErr)
+	activityWorker := backend.NewActivityTaskWorker(be, executor, logger)
+	taskHubWorker := backend.NewTaskHubWorker(be, workflowWorker, activityWorker, logger)
+
+	// Start the worker
+	err := taskHubWorker.Start(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Get the client to the backend
+	taskHubClient := backend.NewTaskHubClient(be)
+
+	return taskHubClient, taskHubWorker, nil
 }
 
 func ConfigureOTLPTracing(ctx context.Context) (*sdktrace.TracerProvider, error) {
@@ -192,21 +147,10 @@ func ConfigureOTLPTracing(ctx context.Context) (*sdktrace.TracerProvider, error)
 	return tp, nil
 }
 
-func shutdownTracer(tp *sdktrace.TracerProvider) error {
-	if tp == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	return tp.Shutdown(ctx)
-}
-
-func DistributedTraceSampleOrchestrator(ctx *task.OrchestrationContext) (any, error) {
-	var targetURL string
-	if err := ctx.GetInput(&targetURL); err != nil {
-		return nil, err
-	}
-	if err := ctx.CallActivity("DoWorkActivity", task.WithActivityInput(100*time.Millisecond)).Await(nil); err != nil {
+// DistributedTraceSampleWorkflow is a simple workflow that's intended to generate
+// distributed trace output to the configured exporter (e.g. zipkin).
+func DistributedTraceSampleWorkflow(ctx *task.WorkflowContext) (any, error) {
+	if err := ctx.CallActivity(DoWorkActivity, task.WithActivityInput(1*time.Second)).Await(nil); err != nil {
 		return nil, err
 	}
 	if err := ctx.CreateTimer(100 * time.Millisecond).Await(nil); err != nil {
@@ -223,6 +167,18 @@ func DoWorkActivity(ctx task.ActivityContext) (any, error) {
 	if err := ctx.GetInput(&duration); err != nil {
 		return nil, err
 	}
+
+	_, childSpan := tracer.Start(ctx.Context(), "activity-subwork")
+	// Simulate doing some sub work
+	select {
+	case <-time.After(2 * time.Second):
+		// Ok
+	case <-ctx.Context().Done():
+		return nil, ctx.Context().Err()
+	}
+	childSpan.End()
+
+	// Simulate doing work
 	select {
 	case <-time.After(duration):
 	case <-ctx.Context().Done():

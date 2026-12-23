@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/microsoft/durabletask-go/api"
-	"github.com/microsoft/durabletask-go/internal/failure"
-	"github.com/microsoft/durabletask-go/internal/protos"
+	"github.com/dapr/durabletask-go/api/protos"
 )
 
-// ErrTaskBlocked is not an error, but rather a control flow signal indicating that an orchestrator
+// ErrTaskBlocked is not an error, but rather a control flow signal indicating that a workflow
 // function has executed as far as it can and that it now needs to unload, dispatch any scheduled tasks,
 // and commit its current execution progress to durable storage.
 // Durable operations also panic with this signal when called by deferred code
@@ -21,137 +19,94 @@ var ErrTaskBlocked = errors.New("the current task is blocked")
 // when configured timeouts expire.
 var ErrTaskCanceled = errors.New("the task was canceled") // CONSIDER: More specific info about the task
 
+// ErrTaskNotSelectable is returned by [WorkflowContext.Select] when one of the given tasks was not
+// created by a WorkflowContext method.
+var ErrTaskNotSelectable = errors.New("task does not support Select")
+
 // Task is an interface for asynchronous durable tasks. A task is conceptually similar to a future.
 type Task interface {
 	Await(v any) error
-}
-
-// IsCompleted reports whether a task has completed successfully, failed, or
-// been canceled. It does not block, consume the result, or advance history.
-// Call Await to retrieve the result or error.
-//
-// The result reflects the current replay position, not necessarily all events
-// already present in history. Completions are applied one at a time, so when
-// WhenAny or Select wakes on a completion, only the selected task is guaranteed
-// complete; other tasks completing in the same batch are not observed until the
-// orchestration waits again. Polling does not yield to the orchestration
-// scheduler, so a loop that only polls never makes progress; use Await,
-// WhenAny, or Select to wait.
-//
-// IsCompleted panics for nil or custom Task implementations, and when called
-// outside an orchestration coroutine. It supports tasks returned by the
-// orchestration context.
-func IsCompleted(t Task) bool {
-	state, ok := taskState(t)
-	if !ok || state == nil {
-		panic(fmt.Sprintf("task type %T cannot be checked for completion", t))
-	}
-	scheduler := state.orchestrationCtx.engineContext().scheduler
-	if scheduler == nil {
-		panic("IsCompleted called outside orchestrator execution")
-	}
-	scheduler.mustCurrent()
-	return state.isCompleted
+	TaskExecutionId() string
 }
 
 type completableTask struct {
-	orchestrationCtx   *OrchestrationContext
-	isCompleted        bool
-	isCanceled         bool
-	rawResult          []byte
-	failureDetails     *protos.TaskFailureDetails
-	localErr           error
-	taskName           string
-	taskVersion        string
-	taskID             int32
-	timerFireAt        time.Time
-	entityID           api.EntityID
-	entityOperation    string
-	completionID       uint64
-	completedCallbacks []func()
-	waiters            map[*coroutine]struct{}
-	scope              *cancellationScope
-	scopeIndex         int
+	workflowCtx       *WorkflowContext
+	isCompleted       bool
+	isCanceled        bool
+	rawResult         []byte
+	failureDetails    *protos.TaskFailureDetails
+	completedCallback func()
+	taskExecutionId   string
+	// advance, when set, runs on every poll (see pollCompleted) before isCompleted is read. Used by
+	// a retry chain's outer task (see internalScheduleTaskWithRetries) to drive itself forward --
+	// start the next attempt once a backoff timer fires, fail or complete once an attempt's outcome
+	// is known -- only when something is actually polling for completion, not as a side effect of
+	// history alone.
+	advance func()
 }
 
-func newTaskInScope(ctx *OrchestrationContext, scope *cancellationScope) *completableTask {
-	ctx.effectContext()
-	task := &completableTask{
-		orchestrationCtx: ctx,
-		waiters:          make(map[*coroutine]struct{}),
-		scope:            scope,
-		scopeIndex:       -1,
+// pollCompleted runs t's advance hook, if any, then reports whether t is completed. Await and
+// Select's poll both call this instead of reading isCompleted directly, so that observing a task is
+// what drives a retry chain forward.
+func (t *completableTask) pollCompleted() bool {
+	if t.advance != nil {
+		t.advance()
 	}
-	if scope != nil {
-		scope.addTask(task)
+	return t.isCompleted
+}
+
+func newTask(ctx *WorkflowContext) *completableTask {
+	return &completableTask{
+		workflowCtx: ctx,
 	}
 	return task
 }
 
-// Await blocks the current orchestrator until the task is complete and then saves the unmarshalled
+// Await blocks the current workflow until the task is complete and then saves the unmarshalled
 // result of the task (if any) into [v].
 //
 // Await will return ErrTaskCanceled if the task was canceled - e.g. due to a timeout.
 //
-// Await may panic with ErrTaskBlocked as the panic value if called on a task that has not yet completed,
-// or if called while the runtime forcibly unloads the current coroutine.
-// This is normal control flow behavior for orchestrator functions and doesn't actually indicate a failure
-// of any kind. However, orchestrator functions must never attempt to recover from such panics to ensure that
-// the orchestration execution can procede normally.
+// Await may panic with ErrTaskBlocked as the panic value if called on a task that has not yet completed.
+// This is normal control flow behavior for workflow functions and doesn't actually indicate a failure
+// of any kind. However, workflow functions must never attempt to recover from such panics to ensure that
+// the workflow execution can proceed normally.
 func (t *completableTask) Await(v any) error {
-	t.orchestrationCtx.effectContext()
-	for {
-		if t.isCompleted {
-			if t.localErr != nil {
-				return t.localErr
-			}
-			if t.isCanceled {
-				return ErrTaskCanceled
-			}
-			if t.failureDetails != nil {
-				details := failure.FromProto(t.failureDetails)
-				if t.entityOperation != "" {
-					return &EntityOperationFailedError{
-						EntityID:       t.entityID,
-						OperationName:  t.entityOperation,
-						FailureDetails: details,
-					}
-				}
-				return &TaskFailedError{
-					TaskName:       t.taskName,
-					TaskVersion:    t.taskVersion,
-					TaskID:         t.taskID,
-					FailureDetails: details,
-				}
-			}
-			if v != nil && len(t.rawResult) > 0 {
-				if err := unmarshalData(t.orchestrationCtx.converter, t.rawResult, v); err != nil {
-					return fmt.Errorf("failed to decode task result: %w", err)
-				}
-			}
-			return nil
-		}
-
-		if scheduler := t.orchestrationCtx.scheduler; scheduler != nil {
-			if current := scheduler.mustCurrent(); current.scope.isCanceled() {
-				return ErrTaskCanceled
-			}
-			scheduler.waitForTask(t)
-			continue
-		}
-
-		ok, err := t.orchestrationCtx.processNextEvent()
-		if err != nil {
-			// TODO: If there is an error here, we need some kind of well-known panic to kill the orchestration
-			panic(err)
-		}
-		if !ok {
-			break
+	if err := t.workflowCtx.awaitUntil(t.pollCompleted); err != nil {
+		return err
+	}
+	if err := t.completionError(); err != nil {
+		return err
+	}
+	if v != nil && len(t.rawResult) > 0 {
+		if err := unmarshalData(t.rawResult, v); err != nil {
+			return fmt.Errorf("failed to decode task result: %w", err)
 		}
 	}
-	panic(ErrTaskBlocked)
+	return nil
 }
 
+func (t *completableTask) TaskExecutionId() string {
+	return t.taskExecutionId
+}
+
+// completionError returns the error a completed task represents -- nil on success, the formatted
+// failure on a failed task, or ErrTaskCanceled on a canceled one -- without touching the task's raw
+// result. It must only be called once t.isCompleted is true.
+func (t *completableTask) completionError() error {
+	if t.failureDetails != nil {
+		return fmt.Errorf("task failed with an error: %v", t.failureDetails.ErrorMessage)
+	}
+	if t.isCanceled {
+		return ErrTaskCanceled
+	}
+	return nil
+}
+
+// onCompleted registers [callback] to run when the task completes. Only one callback may be
+// registered on a task at a time; this package's only current caller, WaitForSingleEvent's internal
+// timer plumbing, registers exactly one, on a task scoped to that single registration and never
+// reused for another.
 func (t *completableTask) onCompleted(callback func()) {
 	if t.isCompleted {
 		callback()
@@ -197,26 +152,7 @@ func (t *completableTask) completeInternal() {
 		return
 	}
 	t.isCompleted = true
-	t.scope.removeTask(t)
-	if scheduler := t.orchestrationCtx.scheduler; scheduler != nil {
-		t.completionID = scheduler.nextCompletionID()
-		for waiter := range t.waiters {
-			scheduler.makeRunnable(waiter)
-		}
-		clear(t.waiters)
+	if t.completedCallback != nil {
+		t.completedCallback()
 	}
-	for _, callback := range t.completedCallbacks {
-		callback()
-	}
-	t.completedCallbacks = nil
-}
-
-func (t *completableTask) addWaiter(c *coroutine) {
-	if !t.isCompleted {
-		t.waiters[c] = struct{}{}
-	}
-}
-
-func (t *completableTask) removeWaiter(c *coroutine) {
-	delete(t.waiters, c)
 }

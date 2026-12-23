@@ -40,27 +40,120 @@ func newTestOrchestrationContext(
 func Test_computeNextDelay(t *testing.T) {
 	time1 := time.Now()
 	time2 := time.Now().Add(1 * time.Minute)
-	basePolicy := RetryPolicy{
-		MaxAttempts:          3,
-		InitialRetryInterval: 2 * time.Second,
-		BackoffCoefficient:   2,
-		MaxRetryInterval:     10 * time.Second,
-		Handle:               func(RetryContext) bool { return true },
-		RetryTimeout:         2 * time.Minute,
+	type args struct {
+		currentTimeUtc time.Time
+		policy         RetryPolicy
+		attempt        int
+		firstAttempt   time.Time
+		err            error
 	}
 	tests := []struct {
-		name        string
-		attempt     int
-		coefficient float64
-		timeout     time.Duration
-		want        time.Duration
+		name string
+		args args
+		want time.Duration
 	}{
-		{"first attempt", 0, 2, 2 * time.Minute, 2 * time.Second},
-		{"second attempt", 1, 2, 2 * time.Minute, 4 * time.Second},
-		{"third attempt", 2, 2, 2 * time.Minute, 8 * time.Second},
-		{"fourth attempt", 3, 2, 2 * time.Minute, 10 * time.Second},
-		{"expired", 3, 2, 30 * time.Second, 0},
-		{"fourth attempt backoff 1", 3, 1, 2 * time.Minute, 2 * time.Second},
+		{
+			name: "first attempt",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   2,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         2 * time.Minute,
+				},
+				attempt:      0,
+				firstAttempt: time1,
+			},
+			want: 2 * time.Second,
+		},
+		{
+			name: "second attempt",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   2,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         2 * time.Minute,
+				},
+				attempt:      1,
+				firstAttempt: time1,
+			},
+			want: 4 * time.Second,
+		},
+		{
+			name: "third attempt",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   2,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         2 * time.Minute,
+				},
+				attempt:      2,
+				firstAttempt: time1,
+			},
+			want: 8 * time.Second,
+		},
+		{
+			name: "fourth attempt",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   2,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         2 * time.Minute,
+				},
+				attempt:      3,
+				firstAttempt: time1,
+			},
+			want: 10 * time.Second,
+		},
+		{
+			name: "expired",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   2,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         30 * time.Second,
+				},
+				attempt:      3,
+				firstAttempt: time1,
+			},
+			want: 0,
+		},
+		{
+			name: "fourth attempt backoff 1",
+			args: args{
+				currentTimeUtc: time2,
+				policy: RetryPolicy{
+					MaxAttempts:          3,
+					InitialRetryInterval: 2 * time.Second,
+					BackoffCoefficient:   1,
+					MaxRetryInterval:     10 * time.Second,
+					Handle:               func(err error) bool { return true },
+					RetryTimeout:         2 * time.Minute,
+				},
+				attempt:      3,
+				firstAttempt: time1,
+			},
+			want: 2 * time.Second,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -15,169 +13,159 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	"github.com/microsoft/durabletask-go/api"
-	"github.com/microsoft/durabletask-go/internal/dttrace"
-	"github.com/microsoft/durabletask-go/internal/failure"
-	"github.com/microsoft/durabletask-go/internal/helpers"
-	"github.com/microsoft/durabletask-go/internal/largepayload"
-	"github.com/microsoft/durabletask-go/internal/protos"
-	"github.com/microsoft/durabletask-go/internal/tagcodec"
+	"github.com/dapr/durabletask-go/api"
+	"github.com/dapr/durabletask-go/api/protos"
+	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/kit/ptr"
 )
 
 type TaskHubGrpcClient struct {
-	client         protos.TaskHubSidecarServiceClient
-	connection     grpc.ClientConnInterface
-	logger         api.Logger
-	largePayloads  *api.LargePayloadOptions
-	defaultVersion string
-	converter      api.DataConverter
-	tracer         *dttrace.ClientTracer
-
-	listenerMu               sync.Mutex
-	listener                 *TaskHubGrpcWorker
-	listenerRecoverUnsettled bool
+	client                  protos.TaskHubSidecarServiceClient
+	logger                  backend.Logger
+	historyCacheConfig      workflowHistoryCacheConfig
+	statefulHistoryDisabled bool
+	reportTimeout           time.Duration
+	reportBudget            time.Duration
+	reportResetBackoff      time.Duration
+	reportResetCalm         time.Duration
 }
 
-func newInfiniteRetries() *backoff.ExponentialBackOff {
-	retries := backoff.NewExponentialBackOff()
-	retries.MaxInterval = 15 * time.Second
-	retries.MaxElapsedTime = 0
-	retries.Reset()
-	return retries
+// statefulHistoryEnabled reports whether the stateful-history optimization is active,
+// avoiding a double negative at the call sites.
+func (c *TaskHubGrpcClient) statefulHistoryEnabled() bool {
+	return !c.statefulHistoryDisabled
 }
 
+// TaskHubGrpcClientOption configures a TaskHubGrpcClient.
 type TaskHubGrpcClientOption func(*TaskHubGrpcClient)
 
-// WithLargePayloads configures externalization and hydration for management payloads.
-func WithLargePayloads(options *api.LargePayloadOptions) TaskHubGrpcClientOption {
-	return func(c *TaskHubGrpcClient) {
-		if options == nil {
-			c.largePayloads = nil
-			return
-		}
-		clone := *options
-		c.largePayloads = &clone
-	}
+// WithStatefulHistoryDisabled opts the worker out of the stateful-history
+// optimization: it does not advertise WORKER_CAPABILITY_STATEFUL_HISTORY, so the
+// sidecar sends the full history on every turn and the worker keeps no history
+// cache. Use to fall back to the pre-optimization behavior.
+func WithStatefulHistoryDisabled() TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) { c.statefulHistoryDisabled = true }
 }
 
-// WithDefaultVersion configures the version used when a top-level orchestration
-// is scheduled without an explicit [api.WithVersion] option.
-func WithDefaultVersion(version string) TaskHubGrpcClientOption {
-	return func(c *TaskHubGrpcClient) {
-		c.defaultVersion = version
-	}
+// WithWorkflowHistoryCacheTTL sets how long an instance's history is retained in
+// the worker's stateful-history cache after its last turn (sliding window).
+// A non-positive value keeps the default.
+func WithWorkflowHistoryCacheTTL(ttl time.Duration) TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) { c.historyCacheConfig.ttl = &ttl }
 }
 
-// WithDataConverter configures application payload serialization.
-func WithDataConverter(converter api.DataConverter) TaskHubGrpcClientOption {
-	return func(c *TaskHubGrpcClient) {
-		c.converter = api.NormalizeDataConverter(converter)
-	}
+// WithWorkflowHistoryCacheSweepInterval sets how often the worker reclaims expired
+// history cache entries. A non-positive value keeps the default.
+func WithWorkflowHistoryCacheSweepInterval(interval time.Duration) TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) { c.historyCacheConfig.sweepInterval = &interval }
 }
 
-// WithTracerProvider enables Durable Task PRODUCER spans for
-// ScheduleNewOrchestration ("create_orchestration:<name>") and RaiseEvent
-// ("orchestration_event:<name>"). Spans are children of the span in the call's
-// context, and a scheduled orchestration is parented to its
-// create_orchestration span. Failed calls mark the span as an error.
-//
-// Any provider is accepted, including otel.GetTracerProvider();
-// tracing.WithIDGenerator and tracing.WithSampler are
-// required only for worker tracing, and a provider configured with them can be
-// shared with the worker. The application owns the provider's configuration and
-// shutdown. Without this option, or with a nil provider, the client emits no
-// spans and only propagates the caller's valid trace context, sampled or
-// unsampled, including its tracestate.
-func WithTracerProvider(provider trace.TracerProvider) TaskHubGrpcClientOption {
-	return func(c *TaskHubGrpcClient) {
-		c.tracer = dttrace.NewClientTracer(provider)
-	}
+// WithWorkflowHistoryCacheMaxInstances sets the maximum number of per-instance
+// histories the worker retains on a single stream. A non-positive value keeps the
+// default.
+func WithWorkflowHistoryCacheMaxInstances(maxInstances int) TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) { c.historyCacheConfig.maxInstances = &maxInstances }
 }
 
-// NewTaskHubGrpcClient creates a client that can be used to manage orchestrations over a borrowed gRPC connection.
-// The caller retains ownership of the connection; this client neither closes nor recreates it. DTS applications that
-// want an owned, resilient management channel should use durabletaskscheduler.NewClient.
-func NewTaskHubGrpcClient(cc grpc.ClientConnInterface, logger api.Logger, opts ...TaskHubGrpcClientOption) *TaskHubGrpcClient {
+// WithWorkflowHistoryCacheMaxBytes sets a budget, in bytes (serialized history
+// size), for the worker's stateful-history cache across all instances on a stream.
+// When exceeded, least-recently-used histories are evicted. A non-positive value
+// means no byte limit (the cache is then bounded only by the instance count and TTL).
+func WithWorkflowHistoryCacheMaxBytes(maxBytes int64) TaskHubGrpcClientOption {
+	return func(c *TaskHubGrpcClient) { c.historyCacheConfig.maxBytes = &maxBytes }
+}
+
+// NewTaskHubGrpcClient creates a client that can be used to manage workflows over a gRPC connection.
+// The gRPC connection must be to a task hub worker that understands the Durable Task gRPC protocol.
+func NewTaskHubGrpcClient(cc grpc.ClientConnInterface, logger backend.Logger, opts ...TaskHubGrpcClientOption) *TaskHubGrpcClient {
 	c := &TaskHubGrpcClient{
-		client:     protos.NewTaskHubSidecarServiceClient(cc),
-		connection: cc,
-		logger:     logger,
-		converter:  api.DefaultDataConverter(),
+		client:             protos.NewTaskHubSidecarServiceClient(cc),
+		logger:             logger,
+		reportTimeout:      defaultReportTimeout,
+		reportBudget:       defaultReportBudget,
+		reportResetBackoff: defaultReportResetBackoff,
+		reportResetCalm:    defaultReportResetCalm,
+		// historyCacheConfig zero value (all nil) means every parameter defaults.
 	}
-	for _, configure := range opts {
-		configure(c)
+	for _, opt := range opts {
+		opt(c)
 	}
 	return c
 }
 
-// ScheduleNewOrchestration schedules a new orchestration instance with a specified set of options for execution.
-func (c *TaskHubGrpcClient) ScheduleNewOrchestration(ctx context.Context, orchestrator string, opts ...api.NewOrchestrationOptions) (_ api.InstanceID, err error) {
-	req := &protos.CreateInstanceRequest{Name: orchestrator}
-	var configErr error
-	for _, configure := range opts {
-		if configErr = configure(req, c.converter); configErr != nil {
-			break
-		}
-	}
-	if req.Version == nil && c.defaultVersion != "" {
-		req.Version = wrapperspb.String(c.defaultVersion)
-	}
-	// Do not generate an ID for a request rejected by an option.
-	if req.InstanceId == "" && configErr == nil {
-		u, err := uuid.NewV7()
-		if err == nil {
-			req.InstanceId = u.String()
-		} else {
-			req.InstanceId = uuid.NewString()
-		}
-	}
-	var span trace.Span
-	if c.tracer != nil {
-		ctx, span = c.tracer.StartCreateOrchestration(ctx, req.Name, req.Version.GetValue(),
-			req.InstanceId, req.ExecutionId.GetValue())
-		defer func() { dttrace.EndClientSpan(span, err) }()
-	}
-	if configErr != nil {
-		return api.EmptyInstanceID, fmt.Errorf(
-			"failed to configure orchestration request: %w",
-			api.WrapInvalidArgument(configErr),
-		)
-	}
-	req.Input, err = largepayload.Externalize(ctx, c.largePayloads, req.Input)
+// ScheduleNewWorkflow schedules a new workflow instance with a specified set of options for execution.
+func (c *TaskHubGrpcClient) ScheduleNewWorkflow(ctx context.Context, workflow string, opts ...api.NewWorkflowOptions) (api.InstanceID, error) {
+	res, err := c.ScheduleNewWorkflowWithResult(ctx, workflow, opts...)
 	if err != nil {
-		return api.EmptyInstanceID, fmt.Errorf("failed to externalize orchestration input: %w", err)
+		return api.EmptyInstanceID, err
+	}
+	return res.InstanceID, nil
+}
+
+// ScheduleNewWorkflowWithResult schedules a new workflow instance like
+// ScheduleNewWorkflow, and also reports whether the sidecar staged the start.
+func (c *TaskHubGrpcClient) ScheduleNewWorkflowWithResult(ctx context.Context, workflow string, opts ...api.NewWorkflowOptions) (*api.ScheduleResult, error) {
+	req := &protos.CreateInstanceRequest{Name: workflow}
+	for _, configure := range opts {
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure create instance request: %w", err)
+		}
+	}
+	if req.InstanceId == "" {
+		req.InstanceId = uuid.NewString()
+	}
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
 	}
 
-	// Propagate the PRODUCER span when tracing is enabled, or the caller's span
-	// otherwise. Unsampled contexts preserve the sampling decision downstream.
-	if req.ParentTraceContext == nil {
-		req.ParentTraceContext = helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx))
+	xspan := trace.SpanFromContext(ctx)
+	if sctx := xspan.SpanContext(); sctx.IsValid() {
+		req.ParentTraceContext = &protos.TraceContext{
+			TraceParent: sctx.TraceID().String(),
+			SpanID:      sctx.SpanID().String(),
+			TraceState:  wrapperspb.String(sctx.TraceState().String()),
+		}
 	}
 
 	resp, err := c.client.StartInstance(ctx, req)
 	if err != nil {
-		return api.EmptyInstanceID, clientRPCError(ctx, "failed to start orchestration", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to start workflow: %w", err)
 	}
-	return api.InstanceID(resp.InstanceId), nil
+	return &api.ScheduleResult{
+		InstanceID: api.InstanceID(resp.GetInstanceId()),
+		Staged:     resp.GetStaged(),
+	}, nil
 }
 
-// FetchOrchestrationMetadata fetches metadata for the specified orchestration from the configured task hub.
+// FetchWorkflowMetadata fetches metadata for the specified workflow from the configured task hub.
 //
-// api.ErrInstanceNotFound is returned when the specified orchestration doesn't exist.
-func (c *TaskHubGrpcClient) FetchOrchestrationMetadata(ctx context.Context, id api.InstanceID, opts ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error) {
+// api.ErrInstanceNotFound is returned when the specified workflow doesn't exist.
+func (c *TaskHubGrpcClient) FetchWorkflowMetadata(ctx context.Context, id api.InstanceID, opts ...api.FetchWorkflowMetadataOptions) (*backend.WorkflowMetadata, error) {
 	req := makeGetInstanceRequest(id, opts)
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
+	}
 	resp, err := c.client.GetInstance(ctx, req)
 	if err != nil {
-		return nil, clientRPCError(ctx, "failed to fetch orchestration metadata", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to fetch workflow metadata: %w", err)
 	}
-	return c.makeOrchestrationMetadata(ctx, resp)
+	return makeWorkflowMetadata(resp)
 }
 
-// WaitForOrchestrationStart waits for an orchestration to start running and returns an [api.OrchestrationMetadata] object that contains
+// WaitForWorkflowStart waits for a workflow to start running and returns an [backend.WorkflowMetadata] object that contains
 // metadata about the started instance.
 //
-// api.ErrInstanceNotFound is returned when the specified orchestration doesn't exist.
-func (c *TaskHubGrpcClient) WaitForOrchestrationStart(ctx context.Context, id api.InstanceID, opts ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error) {
+// api.ErrInstanceNotFound is returned when the specified workflow doesn't exist.
+func (c *TaskHubGrpcClient) WaitForWorkflowStart(ctx context.Context, id api.InstanceID, opts ...api.FetchWorkflowMetadataOptions) (*backend.WorkflowMetadata, error) {
+	if err := api.ValidateTaskRouter(makeGetInstanceRequest(id, opts).GetRouter()); err != nil {
+		return nil, err
+	}
 	var resp *protos.GetInstanceResponse
 	var err error
 	err = backoff.Retry(func() error {
@@ -187,25 +175,24 @@ func (c *TaskHubGrpcClient) WaitForOrchestrationStart(ctx context.Context, id ap
 			if ctx.Err() != nil {
 				return backoff.Permanent(ctx.Err())
 			}
-			mapped := clientRPCError(ctx, "failed to wait for orchestration start", err)
-			if !retryableWaitRPCError(err) {
-				return backoff.Permanent(mapped)
-			}
-			return mapped
+			return fmt.Errorf("failed to wait for workflow start: %w", err)
 		}
 		return nil
 	}, backoff.WithContext(newInfiniteRetries(), ctx))
 	if err != nil {
 		return nil, err
 	}
-	return c.makeOrchestrationMetadata(ctx, resp)
+	return makeWorkflowMetadata(resp)
 }
 
-// WaitForOrchestrationCompletion waits for an orchestration to complete and returns an [api.OrchestrationMetadata] object that contains
+// WaitForWorkflowCompletion waits for a workflow to complete and returns an [backend.WorkflowMetadata] object that contains
 // metadata about the completed instance.
 //
-// api.ErrInstanceNotFound is returned when the specified orchestration doesn't exist.
-func (c *TaskHubGrpcClient) WaitForOrchestrationCompletion(ctx context.Context, id api.InstanceID, opts ...api.FetchOrchestrationMetadataOptions) (*api.OrchestrationMetadata, error) {
+// api.ErrInstanceNotFound is returned when the specified workflow doesn't exist.
+func (c *TaskHubGrpcClient) WaitForWorkflowCompletion(ctx context.Context, id api.InstanceID, opts ...api.FetchWorkflowMetadataOptions) (*backend.WorkflowMetadata, error) {
+	if err := api.ValidateTaskRouter(makeGetInstanceRequest(id, opts).GetRouter()); err != nil {
+		return nil, err
+	}
 	var resp *protos.GetInstanceResponse
 	var err error
 	err = backoff.Retry(func() error {
@@ -215,96 +202,143 @@ func (c *TaskHubGrpcClient) WaitForOrchestrationCompletion(ctx context.Context, 
 			if ctx.Err() != nil {
 				return backoff.Permanent(ctx.Err())
 			}
-			mapped := clientRPCError(ctx, "failed to wait for orchestration completion", err)
-			if !retryableWaitRPCError(err) {
-				return backoff.Permanent(mapped)
-			}
-			return mapped
+			return fmt.Errorf("failed to wait for workflow completion: %w", err)
 		}
 		return nil
 	}, backoff.WithContext(newInfiniteRetries(), ctx))
 	if err != nil {
 		return nil, err
 	}
-	return c.makeOrchestrationMetadata(ctx, resp)
+	return makeWorkflowMetadata(resp)
 }
 
-// TerminateOrchestration terminates a running orchestration by causing it to stop receiving new events and
+// TerminateWorkflow terminates a running workflow by causing it to stop receiving new events and
 // putting it directly into the TERMINATED state.
-func (c *TaskHubGrpcClient) TerminateOrchestration(ctx context.Context, id api.InstanceID, opts ...api.TerminateOptions) error {
+func (c *TaskHubGrpcClient) TerminateWorkflow(ctx context.Context, id api.InstanceID, opts ...api.TerminateOptions) error {
+	_, err := c.TerminateWorkflowWithResult(ctx, id, opts...)
+	return err
+}
+
+// TerminateWorkflowWithResult terminates a workflow like TerminateWorkflow,
+// and also reports whether the sidecar staged the termination.
+func (c *TaskHubGrpcClient) TerminateWorkflowWithResult(ctx context.Context, id api.InstanceID, opts ...api.TerminateOptions) (*api.TerminateResult, error) {
 	req := &protos.TerminateRequest{InstanceId: string(id), Recursive: true}
 	for _, configure := range opts {
-		if err := configure(req, c.converter); err != nil {
-			return fmt.Errorf("failed to configure termination request: %w", api.WrapInvalidArgument(err))
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure termination request: %w", err)
 		}
 	}
-	var err error
-	req.Output, err = largepayload.Externalize(ctx, c.largePayloads, req.Output)
-	if err != nil {
-		return fmt.Errorf("failed to externalize termination output: %w", err)
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
 	}
 
-	_, err = c.client.TerminateInstance(ctx, req)
+	resp, err := c.client.TerminateInstance(ctx, req)
 	if err != nil {
-		return clientRPCError(ctx, "failed to terminate orchestration", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to terminate instance: %w", err)
 	}
-	return nil
+	return &api.TerminateResult{Staged: resp.GetStaged()}, nil
 }
 
-// RaiseEvent sends an asynchronous event notification to a waiting orchestration.
-func (c *TaskHubGrpcClient) RaiseEvent(ctx context.Context, id api.InstanceID, eventName string, opts ...api.RaiseEventOptions) (err error) {
-	if c.tracer != nil {
-		var span trace.Span
-		ctx, span = c.tracer.StartRaiseEvent(ctx, eventName, string(id))
-		defer func() { dttrace.EndClientSpan(span, err) }()
-	}
+// RaiseEvent sends an asynchronous event notification to a waiting workflow.
+func (c *TaskHubGrpcClient) RaiseEvent(ctx context.Context, id api.InstanceID, eventName string, opts ...api.RaiseEventOptions) error {
+	_, err := c.RaiseEventWithResult(ctx, id, eventName, opts...)
+	return err
+}
+
+// RaiseEventWithResult raises an event like RaiseEvent, and also reports
+// whether the sidecar staged the event.
+func (c *TaskHubGrpcClient) RaiseEventWithResult(ctx context.Context, id api.InstanceID, eventName string, opts ...api.RaiseEventOptions) (*api.RaiseEventResult, error) {
 	req := &protos.RaiseEventRequest{InstanceId: string(id), Name: eventName}
 	for _, configure := range opts {
-		if err := configure(req, c.converter); err != nil {
-			return fmt.Errorf("failed to configure raise event request: %w", api.WrapInvalidArgument(err))
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure raise event request: %w", err)
 		}
 	}
-	req.Input, err = largepayload.Externalize(ctx, c.largePayloads, req.Input)
-	if err != nil {
-		return fmt.Errorf("failed to externalize event payload: %w", err)
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
 	}
 
-	if _, err := c.client.RaiseEvent(ctx, req); err != nil {
-		return clientRPCError(ctx, "failed to raise event", err)
+	resp, err := c.client.RaiseEvent(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to raise event: %w", err)
 	}
-	return nil
+	return &api.RaiseEventResult{Staged: resp.GetStaged()}, nil
 }
 
-// SuspendOrchestration suspends an orchestration instance, halting processing of its events until a "resume" operation resumes it.
+// SuspendWorkflow suspends a workflow instance, halting processing of its events until a "resume" operation resumes it.
 //
-// Note that suspended orchestrations are still considered to be "running" even though they will not process events.
-func (c *TaskHubGrpcClient) SuspendOrchestration(ctx context.Context, id api.InstanceID, reason string) error {
+// Note that suspended workflows are still considered to be "running" even though they will not process events.
+func (c *TaskHubGrpcClient) SuspendWorkflow(ctx context.Context, id api.InstanceID, reason string, opts ...api.SuspendOptions) error {
+	_, err := c.SuspendWorkflowWithResult(ctx, id, reason, opts...)
+	return err
+}
+
+// SuspendWorkflowWithResult suspends a workflow like SuspendWorkflow, and
+// also reports whether the sidecar staged the suspension.
+func (c *TaskHubGrpcClient) SuspendWorkflowWithResult(ctx context.Context, id api.InstanceID, reason string, opts ...api.SuspendOptions) (*api.SuspendResult, error) {
 	req := &protos.SuspendRequest{
 		InstanceId: string(id),
 		Reason:     wrapperspb.String(reason),
 	}
-	if _, err := c.client.SuspendInstance(ctx, req); err != nil {
-		return clientRPCError(ctx, "failed to suspend orchestration", err)
+	for _, configure := range opts {
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure suspend request: %w", err)
+		}
 	}
-	return nil
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
+	}
+	resp, err := c.client.SuspendInstance(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to suspend workflow: %w", err)
+	}
+	return &api.SuspendResult{Staged: resp.GetStaged()}, nil
 }
 
-// ResumeOrchestration resumes an orchestration instance that was previously suspended.
-func (c *TaskHubGrpcClient) ResumeOrchestration(ctx context.Context, id api.InstanceID, reason string) error {
+// ResumeWorkflow resumes a workflow instance that was previously suspended.
+func (c *TaskHubGrpcClient) ResumeWorkflow(ctx context.Context, id api.InstanceID, reason string, opts ...api.ResumeOptions) error {
+	_, err := c.ResumeWorkflowWithResult(ctx, id, reason, opts...)
+	return err
+}
+
+// ResumeWorkflowWithResult resumes a workflow like ResumeWorkflow, and also
+// reports whether the sidecar staged the resumption.
+func (c *TaskHubGrpcClient) ResumeWorkflowWithResult(ctx context.Context, id api.InstanceID, reason string, opts ...api.ResumeOptions) (*api.ResumeResult, error) {
 	req := &protos.ResumeRequest{
 		InstanceId: string(id),
 		Reason:     wrapperspb.String(reason),
 	}
-	if _, err := c.client.ResumeInstance(ctx, req); err != nil {
-		return clientRPCError(ctx, "failed to resume orchestration", err)
+	for _, configure := range opts {
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure resume request: %w", err)
+		}
 	}
-	return nil
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return nil, err
+	}
+	resp, err := c.client.ResumeInstance(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to resume workflow: %w", err)
+	}
+	return &api.ResumeResult{Staged: resp.GetStaged()}, nil
 }
 
-// PurgeOrchestrationState deletes the state of the specified orchestration instance.
+// PurgeWorkflowState deletes the state of the specified workflow instance.
 //
-// [api.api.ErrInstanceNotFound] is returned if the specified orchestration instance doesn't exist.
-func (c *TaskHubGrpcClient) PurgeOrchestrationState(ctx context.Context, id api.InstanceID, opts ...api.PurgeOptions) error {
+// [api.ErrInstanceNotFound] is returned if the specified workflow instance doesn't exist.
+func (c *TaskHubGrpcClient) PurgeWorkflowState(ctx context.Context, id api.InstanceID, opts ...api.PurgeOptions) error {
 	req := &protos.PurgeInstancesRequest{
 		Request:         &protos.PurgeInstancesRequest_InstanceId{InstanceId: string(id)},
 		IsOrchestration: true,
@@ -314,216 +348,106 @@ func (c *TaskHubGrpcClient) PurgeOrchestrationState(ctx context.Context, id api.
 			return fmt.Errorf("failed to configure purge request: %w", api.WrapInvalidArgument(err))
 		}
 	}
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
+		return err
+	}
 
 	res, err := c.client.PurgeInstances(ctx, req)
 	if err != nil {
-		return clientRPCError(ctx, "failed to purge orchestration state", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("failed to purge workflow state: %w", err)
 	} else if res.GetDeletedInstanceCount() == 0 {
 		return api.ErrInstanceNotFound
 	}
 	return nil
 }
 
-// SignalEntity sends a fire-and-forget operation to an entity.
-func (c *TaskHubGrpcClient) SignalEntity(ctx context.Context, entityID api.EntityID, operationName string, opts ...api.SignalEntityOptions) error {
-	if err := helpers.ValidateEntityName(entityID.Name); err != nil {
-		return api.WrapInvalidArgument(err)
+// RerunWorkflowFromEvent reruns a workflow from a specific event ID of some
+// source instance ID. If not given, a random new instance ID will be
+// generated and returned. Can optionally give a new input to the target
+// event ID to rerun from.
+func (c *TaskHubGrpcClient) RerunWorkflowFromEvent(ctx context.Context, id api.InstanceID, eventID uint32, opts ...api.RerunOptions) (api.InstanceID, error) {
+	res, err := c.RerunWorkflowFromEventWithResult(ctx, id, eventID, opts...)
+	if err != nil {
+		return "", err
 	}
-	if operationName == "" {
-		return api.WrapInvalidArgument(errors.New("entity operation name must not be empty"))
-	}
-	req := &protos.SignalEntityRequest{
-		InstanceId:         entityID.String(),
-		Name:               operationName,
-		RequestId:          uuid.NewString(),
-		RequestTime:        timestamppb.Now(),
-		ParentTraceContext: helpers.TraceContextFromSpanContext(trace.SpanContextFromContext(ctx)),
+	return res.NewInstanceID, nil
+}
+
+// RerunWorkflowFromEventWithResult reruns a workflow like
+// RerunWorkflowFromEvent, and also reports whether the sidecar staged the
+// rerun.
+func (c *TaskHubGrpcClient) RerunWorkflowFromEventWithResult(ctx context.Context, id api.InstanceID, eventID uint32, opts ...api.RerunOptions) (*api.RerunResult, error) {
+	req := &protos.RerunWorkflowFromEventRequest{
+		SourceInstanceID: string(id),
+		EventID:          eventID,
 	}
 	for _, configure := range opts {
-		if err := configure(req, c.converter); err != nil {
-			return fmt.Errorf("failed to configure signal entity request: %w", api.WrapInvalidArgument(err))
+		if err := configure(req); err != nil {
+			return nil, fmt.Errorf("failed to configure rerun request: %w", err)
 		}
 	}
-	var err error
-	req.Input, err = largepayload.Externalize(ctx, c.largePayloads, req.Input)
-	if err != nil {
-		return fmt.Errorf("failed to externalize entity signal input: %w", err)
-	}
-	if _, err := c.client.SignalEntity(ctx, req); err != nil {
-		return clientRPCError(ctx, "failed to signal entity", err)
-	}
-	return nil
-}
-
-// GetEntity retrieves metadata for an entity instance or returns nil when it doesn't exist.
-// State is included unless ExcludeState is set.
-func (c *TaskHubGrpcClient) GetEntity(
-	ctx context.Context,
-	entityID api.EntityID,
-	options ...api.GetEntityOptions,
-) (*api.EntityMetadata, error) {
-	if err := helpers.ValidateEntityName(entityID.Name); err != nil {
-		return nil, api.WrapInvalidArgument(err)
-	}
-	if len(options) > 1 {
-		return nil, api.WrapInvalidArgument(errors.New("at most one entity metadata options value may be supplied"))
-	}
-	includeState := len(options) == 0 || !options[0].ExcludeState
-	response, err := c.client.GetEntity(ctx, &protos.GetEntityRequest{
-		InstanceId:   entityID.String(),
-		IncludeState: includeState,
-	})
-	if err != nil {
-		return nil, clientRPCError(ctx, "failed to get entity metadata", err)
-	}
-	if !response.Exists || response.Entity == nil {
-		return nil, nil
-	}
-	return entityMetadataFromProto(ctx, c.largePayloads, c.converter, response.Entity, includeState)
-}
-
-// QueryEntities queries entities matching the supplied filters.
-func (c *TaskHubGrpcClient) QueryEntities(ctx context.Context, query api.EntityQuery) (*api.EntityQueryResults, error) {
-	if query.PageSize < 0 {
-		return nil, api.WrapInvalidArgument(errors.New("entity query page size must not be negative"))
-	}
-	if err := api.ValidateTimeRange(query.LastModifiedFrom, query.LastModifiedTo); err != nil {
+	if err := api.ValidateTaskRouter(req.GetRouter()); err != nil {
 		return nil, err
 	}
-	protoQuery := &protos.EntityQuery{
-		IncludeState:     !query.ExcludeState,
-		IncludeTransient: query.IncludeTransient,
-	}
-	if query.InstanceIDStartsWith != "" {
-		protoQuery.InstanceIdStartsWith = wrapperspb.String(normalizeEntityQueryPrefix(query.InstanceIDStartsWith))
-	}
-	if !query.LastModifiedFrom.IsZero() {
-		protoQuery.LastModifiedFrom = timestamppb.New(query.LastModifiedFrom)
-	}
-	if !query.LastModifiedTo.IsZero() {
-		protoQuery.LastModifiedTo = timestamppb.New(query.LastModifiedTo)
-	}
-	if query.PageSize > 0 {
-		protoQuery.PageSize = wrapperspb.Int32(query.PageSize)
-	}
-	if query.ContinuationToken != "" {
-		protoQuery.ContinuationToken = wrapperspb.String(query.ContinuationToken)
-	}
-	response, err := c.client.QueryEntities(ctx, &protos.QueryEntitiesRequest{Query: protoQuery})
+
+	resp, err := c.client.RerunWorkflowFromEvent(ctx, req)
 	if err != nil {
-		return nil, clientRPCError(ctx, "failed to query entities", err)
-	}
-	result := &api.EntityQueryResults{
-		Entities:          make([]*api.EntityMetadata, 0, len(response.Entities)),
-		ContinuationToken: response.ContinuationToken.GetValue(),
-	}
-	for _, entity := range response.Entities {
-		metadata, err := entityMetadataFromProto(
-			ctx,
-			c.largePayloads,
-			c.converter,
-			entity,
-			!query.ExcludeState,
-		)
-		if err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		result.Entities = append(result.Entities, metadata)
+		return nil, err
 	}
-	return result, nil
+
+	return &api.RerunResult{
+		NewInstanceID: api.InstanceID(resp.GetNewInstanceID()),
+		Staged:        resp.GetStaged(),
+	}, nil
 }
 
-// CleanEntityStorage removes empty entities and releases orphaned locks.
-func (c *TaskHubGrpcClient) CleanEntityStorage(
-	ctx context.Context,
-	options ...api.CleanEntityStorageOptions,
-) (*api.CleanEntityStorageResult, error) {
-	if len(options) > 1 {
-		return nil, api.WrapInvalidArgument(errors.New("at most one entity cleanup options value may be supplied"))
+func (c *TaskHubGrpcClient) ListInstanceIDs(ctx context.Context, opts ...api.ListInstanceIDsOptions) (*backend.ListInstanceIDsResponse, error) {
+	req := protos.ListInstanceIDsRequest{
+		PageSize: ptr.Of(uint32(1024)),
 	}
-	var option api.CleanEntityStorageOptions
-	if len(options) == 1 {
-		option = options[0]
-	}
-	result := new(api.CleanEntityStorageResult)
-	continuationToken := option.ContinuationToken
-	seenTokens := make(map[string]struct{})
-	if continuationToken != "" {
-		seenTokens[continuationToken] = struct{}{}
-	}
-	for {
-		request := &protos.CleanEntityStorageRequest{
-			RemoveEmptyEntities:  !option.PreserveEmptyEntities,
-			ReleaseOrphanedLocks: !option.PreserveOrphanedLocks,
-		}
-		if continuationToken != "" {
-			request.ContinuationToken = wrapperspb.String(continuationToken)
-		}
-		response, err := c.client.CleanEntityStorage(ctx, request)
-		if err != nil {
-			return nil, clientRPCError(ctx, "failed to clean entity storage", err)
-		}
-		result.EmptyEntitiesRemoved += response.EmptyEntitiesRemoved
-		result.OrphanedLocksReleased += response.OrphanedLocksReleased
-		result.ContinuationToken = response.ContinuationToken.GetValue()
-		if option.SinglePage || result.ContinuationToken == "" {
-			return result, nil
-		}
-		if _, duplicate := seenTokens[result.ContinuationToken]; duplicate {
-			return nil, fmt.Errorf("entity cleanup returned repeated continuation token %q", result.ContinuationToken)
-		}
-		seenTokens[result.ContinuationToken] = struct{}{}
-		continuationToken = result.ContinuationToken
-	}
-}
 
-func entityMetadataFromProto(
-	ctx context.Context,
-	options *api.LargePayloadOptions,
-	converter api.DataConverter,
-	entity *protos.EntityMetadata,
-	includeState bool,
-) (*api.EntityMetadata, error) {
-	if entity == nil {
-		return nil, fmt.Errorf("entity metadata must not be nil")
+	for _, configure := range opts {
+		configure(&req)
 	}
-	entityID, err := api.EntityIDFromString(entity.InstanceId)
+
+	resp, err := c.client.ListInstanceIDs(ctx, &req)
 	if err != nil {
-		return nil, fmt.Errorf("invalid entity metadata instance ID %q: %w", entity.InstanceId, err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to list instance IDs: %w", err)
 	}
-	metadata := &api.EntityMetadata{
-		InstanceID:       entityID,
-		BacklogQueueSize: entity.BacklogQueueSize,
-		LockedBy:         entity.LockedBy.GetValue(),
-		StateIncluded:    includeState,
-		HasState:         includeState && entity.SerializedState != nil,
-		Converter:        converter,
+
+	return resp, nil
+}
+
+func (c *TaskHubGrpcClient) GetInstanceHistory(ctx context.Context, id api.InstanceID, opts ...api.GetInstanceHistoryOptions) (*backend.GetInstanceHistoryResponse, error) {
+	req := protos.GetInstanceHistoryRequest{
+		InstanceId: id.String(),
 	}
-	if entity.LastModifiedTime != nil {
-		metadata.LastModifiedTime = entity.LastModifiedTime.AsTime()
+
+	for _, configure := range opts {
+		configure(&req)
 	}
-	if !metadata.HasState {
-		return metadata, nil
-	}
-	state, err := largepayload.Hydrate(ctx, options, entity.SerializedState)
+
+	resp, err := c.client.GetInstanceHistory(ctx, &req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to hydrate entity state: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to get instance history: %w", err)
 	}
-	metadata.SerializedState = state.GetValue()
-	return metadata, nil
+
+	return resp, nil
 }
 
-func normalizeEntityQueryPrefix(value string) string {
-	value = strings.TrimPrefix(value, "@")
-	name, key, hasKey := strings.Cut(value, "@")
-	prefix := "@" + helpers.ToLowerInvariant(name)
-	if hasKey {
-		return prefix + "@" + key
-	}
-	return prefix
-}
-
-func makeGetInstanceRequest(id api.InstanceID, opts []api.FetchOrchestrationMetadataOptions) *protos.GetInstanceRequest {
+func makeGetInstanceRequest(id api.InstanceID, opts []api.FetchWorkflowMetadataOptions) *protos.GetInstanceRequest {
 	req := &protos.GetInstanceRequest{
 		InstanceId:          string(id),
 		GetInputsAndOutputs: true,
@@ -534,56 +458,31 @@ func makeGetInstanceRequest(id api.InstanceID, opts []api.FetchOrchestrationMeta
 	return req
 }
 
-// makeOrchestrationMetadata validates and converts protos.GetInstanceResponse to api.OrchestrationMetadata
-// api.ErrInstanceNotFound is returned when the specified orchestration doesn't exist.
-func (c *TaskHubGrpcClient) makeOrchestrationMetadata(
-	ctx context.Context,
-	resp *protos.GetInstanceResponse,
-) (*api.OrchestrationMetadata, error) {
+// makeWorkflowMetadata validates and converts protos.GetInstanceResponse to backend.WorkflowMetadata
+// api.ErrInstanceNotFound is returned when the specified workflow doesn't exist.
+func makeWorkflowMetadata(resp *protos.GetInstanceResponse) (*backend.WorkflowMetadata, error) {
 	if !resp.Exists {
 		return nil, api.ErrInstanceNotFound
 	}
-	if resp.OrchestrationState == nil {
-		return nil, fmt.Errorf("orchestration state is nil")
+	if resp.WorkflowState == nil {
+		return nil, fmt.Errorf("workflow state is nil")
 	}
-	if err := largepayload.TransformOrchestrationState(ctx, c.largePayloads, resp.OrchestrationState); err != nil {
-		return nil, fmt.Errorf("failed to hydrate orchestration metadata: %w", err)
-	}
-	return orchestrationMetadataFromState(resp.OrchestrationState, c.converter)
-}
 
-func orchestrationMetadataFromState(
-	state *protos.OrchestrationState,
-	converter api.DataConverter,
-) (*api.OrchestrationMetadata, error) {
-	if state == nil {
-		return nil, errors.New("orchestration state is nil")
-	}
-	metadata := &api.OrchestrationMetadata{
-		InstanceID:             api.InstanceID(state.InstanceId),
-		Name:                   state.Name,
-		Version:                state.Version.GetValue(),
-		ExecutionID:            state.ExecutionId.GetValue(),
-		ParentInstanceID:       api.InstanceID(state.ParentInstanceId.GetValue()),
-		RuntimeStatus:          state.OrchestrationStatus,
-		SerializedInput:        state.Input.GetValue(),
-		SerializedCustomStatus: state.CustomStatus.GetValue(),
-		SerializedOutput:       state.Output.GetValue(),
-		FailureDetails:         failure.FromProto(state.FailureDetails),
-		Tags:                   tagcodec.DecodeUserTagsOrPlain(state.Tags),
-		Converter:              converter,
-	}
-	if state.ScheduledStartTimestamp != nil {
-		metadata.ScheduledStartAt = state.ScheduledStartTimestamp.AsTime()
-	}
-	if state.CreatedTimestamp != nil {
-		metadata.CreatedAt = state.CreatedTimestamp.AsTime()
-	}
-	if state.LastUpdatedTimestamp != nil {
-		metadata.LastUpdatedAt = state.LastUpdatedTimestamp.AsTime()
-	}
-	if state.CompletedTimestamp != nil {
-		metadata.CompletedAt = state.CompletedTimestamp.AsTime()
+	metadata := &backend.WorkflowMetadata{
+		InstanceId:       resp.GetWorkflowState().GetInstanceId(),
+		Name:             resp.GetWorkflowState().GetName(),
+		RuntimeStatus:    resp.GetWorkflowState().GetWorkflowStatus(),
+		Input:            resp.GetWorkflowState().GetInput(),
+		CustomStatus:     resp.GetWorkflowState().GetCustomStatus(),
+		Output:           resp.GetWorkflowState().GetOutput(),
+		CreatedAt:        resp.GetWorkflowState().GetCreatedTimestamp(),
+		LastUpdatedAt:    resp.GetWorkflowState().GetLastUpdatedTimestamp(),
+		CompletedAt:      resp.GetWorkflowState().GetCompletedTimestamp(),
+		FailureDetails:   resp.GetWorkflowState().GetFailureDetails(),
+		Version:          resp.GetWorkflowState().GetVersion(),
+		StartedAt:        resp.GetWorkflowState().GetStartedAt(),
+		ParentInstanceId: resp.GetWorkflowState().GetParentInstanceId().GetValue(),
+		ParentAppId:      resp.GetWorkflowState().GetParentAppId(),
 	}
 	return metadata, nil
 }

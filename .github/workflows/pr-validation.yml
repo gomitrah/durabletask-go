@@ -2,12 +2,12 @@ name: PR Validation
 
 # Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
+  # Triggers the workflow on push or pull request events for the "main" and release branches
   push:
-    branches: [ "main" ]
+    branches: [ "main", "release-*" ]
     paths-ignore: [ '**.md' ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "release-*" ]
     paths-ignore: [ '**.md' ]
 
   # Allows you to run this workflow manually from the Actions tab
@@ -31,47 +31,42 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - go-version: '1.26.x'
-            test-kind: coverage
-            test-command: >-
-              go test ./... -count=1 -timeout=20m
-              -coverpkg=./api,./task,./client,./durabletaskscheduler,./durabletasktest,./exporthistory,./payload,./internal/contextprop,./internal/failure,./internal/grpcerrors,./internal/helpers,./internal/historyconv,./internal/inmemory,./internal/largepayload,./internal/tagcodec
-          - go-version: '1.27.x'
-            test-kind: race
-            test-command: go test -race ./... -count=1 -timeout=30m
+        go-version: [ '1.27.x' ]
 
-    # Boot up the local Durable Task Scheduler emulator and Azurite, which back
-    # the end-to-end and blob storage tests.
+    # Boot up a local, clean postgres instance for the postgres tests
     services:
-      dts:
-        image: mcr.microsoft.com/dts/dts-emulator:latest@sha256:e85c1dff91544917c64bba4c8084444106d62e842f190b5c1fa0f5ecfcf046a3
+      # Label used to access the service container
+      postgres:
+        # Docker Hub image
+        image: postgres:13.18
         env:
-          # work-item filter tests run wildcard workers on their own hub.
-          DTS_TASK_HUB_NAMES: default,filters
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        # Set health checks to wait until postgres has started
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
         ports:
-          - 8080:8080
-          - 8082:8082
-
-      azurite:
-        image: mcr.microsoft.com/azure-storage/azurite:3.37.0
-        ports:
-          - 10000:10000
-
+          # Maps tcp port 5432 on service container to the host
+          - 5432:5432
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-          
+          submodules: true
+
       - name: Setup Go environment
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
-          
-      - name: Download module dependencies
-        run: go mod download
-      
+
+      - name: Install dependencies
+        run: go get .
+
       - name: Install Protoc
         shell: bash
         env:
@@ -105,51 +100,10 @@ jobs:
       - name: Generate grpc code
         run: protoc --go_out=. --go-grpc_out=. -I ./vendored/durabletask-protobuf/protos orchestrator_service.proto
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Run unit tests
+        run: go test -race $(go list ./... | grep -v /tests)
 
-      - name: Build and test orchestratorvet
-        run: |
-          cd cmd/orchestratorvet
-          go mod download
-          go test ./...
-          go build -o "$RUNNER_TEMP/orchestratorvet" .
-
-      - name: Check orchestrators for replay hazards
-        run: |
-          go vet -vettool="$RUNNER_TEMP/orchestratorvet" ./...
-
-      - name: Build distributed tracing sample module
-        working-directory: samples/distributedtracing
-        run: |
-          go mod download
-          go test ./...
-
-      # Dependabot does not update this pin. It must read export data from the
-      # newest Go in the matrix; Go 1.27.2 emits V5, which needs v2.14.0+.
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.14.0
-
-      - name: Wait for service emulators
-        run: |
-          curl --fail --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8082/
-          timeout 60 bash -c 'until </dev/tcp/127.0.0.1/8080; do sleep 1; done'
-          timeout 60 bash -c 'until </dev/tcp/127.0.0.1/10000; do sleep 1; done'
-
-      # The race run also executes every test on the latest Go version, so only
-      # the minimum supported Go version needs a separate non-race execution.
-      #
-      # AZURITE_CONNECTION_STRING is supplied by the repository variable of the
-      # same name so no account key is stored in the repository. The Azurite
-      # tests skip themselves when it is unset. Populate it with Azurite's
-      # well-known development credentials:
-      # https://learn.microsoft.com/azure/storage/common/storage-use-azurite#well-known-storage-account-and-key
-      - name: Run full repository ${{ matrix.test-kind }} tests
+      - name: Run integration tests
         env:
-          DTS_EMULATOR_ENDPOINT: "http://127.0.0.1:8080"
-          DTS_TASK_HUB: "default"
-          DTS_FILTER_TASK_HUB: "filters"
-          AZURITE_CONNECTION_STRING: ${{ vars.AZURITE_CONNECTION_STRING }}
-        run: ${{ matrix.test-command }}
+          POSTGRES_ENABLED: "true"
+        run: go test -race ./tests/... -coverpkg ./api,./task,./client,./backend/...,./api/helpers
